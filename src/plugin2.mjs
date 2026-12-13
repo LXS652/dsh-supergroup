@@ -351,8 +351,9 @@ export function apply(ctx, config) {
         }
     }
 
-    const safety = ctx.root === undefined ? ctx : ctx.root;
-    const safetyTools = typeof safety.get === 'function' ? safety.get('tools') : undefined;
+    // DSH 0.3 起 cordis 不再暴露 ctx.root（访问会抛 cannot get property "root"
+    // without inject）；tools 已在 inject 里声明，直接用当前 ctx 取即可。
+    const safetyTools = typeof ctx.get === 'function' ? ctx.get('tools') : ctx.tools;
 
     const state = {
         dataDir: paths.dataDir,
@@ -1429,7 +1430,7 @@ export function apply(ctx, config) {
     }
 
     const eventTargets = [];
-    for (const target of [ctx, ctx.root]) {
+    for (const target of [ctx]) {
         if (!target || typeof target.on !== 'function' || eventTargets.includes(target)) continue;
         eventTargets.push(target);
         try {

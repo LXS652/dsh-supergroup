@@ -115,7 +115,8 @@ test('a) completed 上报后只向 lead 投一次固定格式唤醒', async () =
         assert.equal(wakes.length, 1);
         assert.equal(wakes[0].request.sessionId, LEAD);
         assert.equal(wakes[0].request.requestId, `ms-wake-${taskRequestId}-completed`);
-        assert.equal(wakes[0].request.mode, 'followup');
+    // DSH 0.3 的 SessionPromptRequest.mode 只有 'queue' | 'steer'。
+    assert.equal(wakes[0].request.mode, 'queue');
         const text = wakes[0].request.content[0].text;
         assert.match(text, /^\[成员上报\] /);
         assert.match(text, new RegExp(MEMBER));

@@ -117,7 +117,8 @@ test('1) 正常通知：唯一整体，投给 lead，固定模板', async () => 
         const wakes = host.calls.filter(item => item.request.requestId.startsWith('ms-wake-notify-'));
         assert.equal(wakes.length, 1);
         assert.equal(wakes[0].request.sessionId, LEAD);
-        assert.equal(wakes[0].request.mode, 'followup');
+    // DSH 0.3 的 SessionPromptRequest.mode 只有 'queue' | 'steer'。
+    assert.equal(wakes[0].request.mode, 'queue');
         assert.match(wakes[0].request.requestId, /^ms-wake-notify-[0-9a-f]{8}-[0-9a-f]{8}-\d+$/);
         assert.match(wakes[0].request.content[0].text, /^\[成员通知\] session-member-a · 迁移整体：A1 ping（详情：调用 ms2_status）$/);
     } finally {

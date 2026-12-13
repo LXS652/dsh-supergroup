@@ -85,11 +85,8 @@ async function makeHost({ prompt, selfTest, historyPages, ledgerRecords, control
     const ctx = {
         tools,
         on,
-        root: {
-            get(name) { return name === 'tools' ? tools : undefined; },
-            on
-        },
         get(name) {
+            if (name === 'tools') return tools;
             if (name === 'commands') return commands;
             if (name !== 'sessionController') return undefined;
             controllerPolls += 1;
@@ -218,8 +215,12 @@ test('权限面：跨会话通道只归主会话，名单外会话不受影响',
 
         // 主会话不受限
         assert.equal(ask('send_message', LEAD), undefined);
-        // 成员不能直发/派工
-        assert.match(String(ask('send_message', MEMBER)), /coordinator-only/);
+        // 官方通道（send_message/subagent）不再由本插件收掉：与官方冲突时以官方为准
+        assert.equal(ask('send_message', MEMBER), undefined, '成员仍需能用官方 send_message');
+        assert.equal(ask('subagent', MEMBER), undefined, '成员仍需能用官方 subagent');
+        assert.equal(ask('subagent_fork', MEMBER), undefined);
+        // 本插件自己的跨会话通道仍只归主会话
+        assert.match(String(ask('ms_dispatch', MEMBER)), /coordinator-only/);
         assert.match(String(ask('ms2_dispatch', MEMBER)), /MS2_MEMBER_DENIED/);
         // 成员只豁免精确匹配的 ms2_report / ms2_notify；前缀相似名仍被拒
         assert.equal(ask('ms2_report', MEMBER), undefined);
@@ -266,7 +267,8 @@ test('事件观测：双处监听同一条事件只结算一次，日志只记�
         const ok = await host.call('ms2_dispatch', { request: JSON.stringify({ memberId: MEMBER, text: '双监' }) }, LEAD);
         assert.equal(ok.status, 'ok');
         const requestId = host.calls[0].request.requestId;
-        assert.equal(host.listeners.get('session/event').length, 2, '插件 ctx root 各注册一次，必须去重');
+        // DSH 0.3 起没有 ctx.root，插件只在自身 ctx 上注册一次。
+        assert.equal(host.listeners.get('session/event').length, 1, '草稿：只应注册一次全局监听');
 
         const events = [
             { type: 'turn/start', data: { turn: 5 } },
@@ -633,11 +635,11 @@ test('成员被移除后 guard 立刻恢复普通权限，不残留旧策略', a
 
         const added = await host.call('ms2_members', { request: 'add session-temp' }, LEAD);
         assert.equal(added.status, 'ok');
-        assert.match(String(guard({ name: 'send_message', agent: { id: 'session-temp' } })), /coordinator-only/);
+        assert.match(String(guard({ name: 'ms_dispatch', agent: { id: 'session-temp' } })), /coordinator-only/);
 
         const removed = await host.call('ms2_members', { request: 'remove session-temp' }, LEAD);
         assert.equal(removed.status, 'ok');
-        assert.equal(guard({ name: 'send_message', agent: { id: 'session-temp' } }), undefined);
+        assert.equal(guard({ name: 'ms_dispatch', agent: { id: 'session-temp' } }), undefined);
     } finally {
         await host.cleanup();
     }
@@ -950,13 +952,13 @@ test('整体改成员：全量覆盖、lead 不能入列、移除成员后 guard
 
         const grown = await host.runCommand(`group members ${JSON.stringify({ group: groupId, members: [MEMBER, 'session-temp', 'session-guest'] })}`, { id: LEAD });
         assert.equal(grown.kind, 'success', grown.text);
-        assert.match(String(guard({ name: 'send_message', agent: { id: 'session-temp' } })), /coordinator-only/);
-        assert.match(String(guard({ name: 'send_message', agent: { id: 'session-guest' } })), /coordinator-only/);
+        assert.match(String(guard({ name: 'ms_dispatch', agent: { id: 'session-temp' } })), /coordinator-only/);
+        assert.match(String(guard({ name: 'ms_dispatch', agent: { id: 'session-guest' } })), /coordinator-only/);
 
         const shrunk = await host.runCommand(`group members ${JSON.stringify({ group: groupId, members: ['session-temp'] })}`, { id: LEAD });
         assert.equal(shrunk.kind, 'success', shrunk.text);
-        assert.equal(guard({ name: 'send_message', agent: { id: 'session-guest' } }), undefined, '移除后普通权限立刻恢复');
-        assert.match(String(guard({ name: 'send_message', agent: { id: 'session-temp' } })), /coordinator-only/);
+        assert.equal(guard({ name: 'ms_dispatch', agent: { id: 'session-guest' } }), undefined, '移除后普通权限立刻恢复');
+        assert.match(String(guard({ name: 'ms_dispatch', agent: { id: 'session-temp' } })), /coordinator-only/);
 
         const withLead = await host.runCommand(`group members ${JSON.stringify({ group: groupId, members: [LEAD, 'session-temp'] })}`, { id: LEAD });
         assert.equal(withLead.kind, 'error');

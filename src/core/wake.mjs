@@ -259,7 +259,9 @@ export function createWaker({
             sessionId: leadSessionId,
             requestId: wakeRequestId,
             content: [{ type: 'text', text }],
-            mode: 'followup'
+            // DSH 0.3 的 SessionPromptRequest.mode 只有 'queue' | 'steer'；
+            // 'queue' 即非打断的排队投递（旧版的 'followup' 已不存在）。
+            mode: 'queue'
         };
         const result = promptOnce({
             request,
@@ -333,7 +335,8 @@ export function createWaker({
             sessionId: leadSessionId,
             requestId,
             content: [{ type: 'text', text }],
-            mode: 'followup'
+            // 同上：0.3 只有 'queue' | 'steer'，这里必须排队而不是打断。
+            mode: 'queue'
         };
         const result = promptOnce({
             request,

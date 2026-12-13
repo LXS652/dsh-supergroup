@@ -19,6 +19,14 @@ test('主会话可用跨会话通道，成员一律不可用', () => {
     }
 });
 
+test('与官方冲突时以官方为准：官方 Agent Teams/subagent 原语不被成员策略收掉', () => {
+    for (const official of ['send_message', 'list_agents', 'wait_agent', 'subagent', 'subagent_fork', 'team_task_create', 'team_task_list']) {
+        assert.equal(CROSS_SESSION_TOOLS.includes(official), false, `${official} 属于官方原语，不应列入本插件禁用集`);
+        const member = policyFor({ sessionId: 'm', roleClass: 'assistant', tools: [] });
+        assert.equal(checkToolAllowed(member, official).allowed, true, `成员应保留官方工具 ${official}`);
+    }
+});
+
 test('同级：不同角色之间没有等级差，业务工具默认照旧', () => {
     const assistant = policyFor({ sessionId: 'a', roleClass: 'assistant', tools: [] });
     const persona = policyFor({ sessionId: 'b', roleClass: 'persona', tools: [] });

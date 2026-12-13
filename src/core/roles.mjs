@@ -6,12 +6,15 @@
  * 因此成员一律禁用“跨会话直发/派工/委派”类工具；它自己的业务工具照常保留。
  */
 
-/** 跨会话通道：只有主会话（协调者）可以使用，成员一律禁用。 */
+/**
+ * 本插件自己的旧跨会话通道：只有主会话（协调者）可以使用，成员一律禁用。
+ *
+ * 与官方功能冲突时以官方为准：`send_message`、`subagent`、`subagent_fork` 现在是
+ * DSH 官方 Agent Teams / subagent 的原语，不再由本插件收掉。成员若同时是官方
+ * 子代理，必须还能正常用官方通道和主会话通信，这里不能拦。
+ */
 export const CROSS_SESSION_TOOLS = Object.freeze([
-    'send_message',
     'spawn_teammate',
-    'subagent',
-    'subagent_fork',
     'ms_dispatch',
     'ms_enqueue',
     'ms_control',
