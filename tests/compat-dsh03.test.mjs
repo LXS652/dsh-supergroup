@@ -45,5 +45,5 @@ test('DSH 0.3：package.json 声明 engines.dsh 且接受 0.3.0-rc.1', () => {
     const pkg = JSON.parse(read('package.json'));
     assert.equal(typeof pkg.engines?.dsh, 'string');
     assert.equal(pkg.engines.dsh, '^0.3.0-rc.1');
-    assert.equal(pkg.version, '1.4.0');
+    assert.equal(pkg.version, '1.5.0');
 });

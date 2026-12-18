@@ -1,7 +1,7 @@
 /** v4 无工单通知：归属反查、频控、去重、失败可见。 */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply } from '../src/plugin2.mjs';
@@ -334,6 +334,105 @@ test('12) 超长摘要按码点截 200，不切坏代理对', async () => {
         assert.equal(text.isWellFormed(), true);
         const body = text.slice(text.indexOf('：') + 1, text.indexOf('（详情'));
         assert.equal([...body].length, 200);
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('13) 去重键按截断后的摘要：前 200 码点相同、后面不同算同一条，第 200 码点不同算两条', async () => {
+    const host = await makeHost();
+    try {
+        const prefix = '前'.repeat(200);
+        const first = JSON.parse((await host.notify(`${prefix}甲`)).data);
+        assert.equal(first.wake, 'sent');
+        const second = JSON.parse((await host.notify(`${prefix}乙`)).data);
+        assert.equal(second.wake, 'duplicate', '截断后展示文字相同，应判重复');
+        assert.equal(second.dedupeKey, first.dedupeKey);
+        assert.equal(second.requestId, first.requestId);
+        assert.equal(host.calls.filter(item => item.request.requestId.startsWith('ms-wake-notify-')).length, 1);
+
+        // 截断后的第 200 码点不同：属于不同摘要，应正常投递。
+        const other = JSON.parse((await host.notify(`${'前'.repeat(199)}乙${'甲'.repeat(50)}`)).data);
+        assert.equal(other.wake, 'sent');
+        assert.notEqual(other.dedupeKey, first.dedupeKey);
+        assert.notEqual(other.requestId, first.requestId);
+        assert.equal(host.calls.filter(item => item.request.requestId.startsWith('ms-wake-notify-')).length, 2);
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('14) notify 确定性失败退还额度且不占去重：连续 6 次失败后第 7 条仍发送，失败过的摘要可重试', async () => {
+    let attempts = 0;
+    const host = await makeHost({
+        prompt(request) {
+            if (request.requestId.startsWith('ms-wake-notify-')) {
+                attempts += 1;
+                if (attempts <= 6) {
+                    const error = new Error('主会话忙');
+                    error.code = 'session/agent-busy';
+                    throw error;
+                }
+            }
+            return { accepted: true };
+        }
+    });
+    try {
+        const outcomes = [];
+        for (let index = 1; index <= 7; index += 1) {
+            outcomes.push(JSON.parse((await host.notify(`失败重试-${index}`)).data).wake);
+        }
+        assert.deepEqual(outcomes, ['error', 'error', 'error', 'error', 'error', 'error', 'sent']);
+        assert.equal(attempts, 7, '6 次确定性失败不占当分钟额度');
+
+        // 之前失败过的摘要不占去重窗口：可立即重试并成功。
+        const retried = JSON.parse((await host.notify('失败重试-1')).data);
+        assert.equal(retried.wake, 'sent', '确定性失败后同一摘要可重试');
+        assert.equal(attempts, 8);
+
+        const snapshot = await waitFor(async () => {
+            const current = await host.status();
+            return current.wakeSent.length >= 2 ? current : null;
+        });
+        assert.equal(snapshot.wakeSent.length, 2);
+        assert.equal(snapshot.wakeEvents.length, 6);
+        assert.ok(snapshot.wakeEvents.every(item => item.outcome === 'failed' && item.code === 'session/agent-busy'));
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('15) notify 成功写 wake-sent 账本（带 summary/detail）并出现在 ms2_status.wakeSent，不进 wakeEvents', async () => {
+    const host = await makeHost();
+    try {
+        const result = await host.notify('通知记账', MEMBER, '详情在这里');
+        assert.equal(JSON.parse(result.data).wake, 'sent');
+        const snapshot = await waitFor(async () => {
+            const current = await host.status();
+            return current.wakeSent.length === 1 ? current : null;
+        });
+        const sent = snapshot.wakeSent[0];
+        assert.equal(sent.wakeKind, 'notify');
+        assert.equal(sent.outcome, 'sent');
+        assert.equal(sent.taskRequestId, null);
+        assert.equal(sent.memberSessionId, MEMBER);
+        assert.equal(sent.summary, '通知记账');
+        assert.equal(typeof sent.groupId, 'string');
+        assert.match(sent.requestId, /^ms-wake-notify-/);
+        assert.deepEqual(snapshot.wakeEvents, [], '成功通知不进失败列表');
+
+        const rows = (await readFile(join(host.directory, 'tasks.jsonl'), 'utf8'))
+            .trim()
+            .split('\n')
+            .map(line => JSON.parse(line))
+            .filter(row => row.kind === 'wake-sent');
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].wakeKind, 'notify');
+        assert.equal(rows[0].outcome, 'sent');
+        assert.equal(rows[0].summary, '通知记账');
+        assert.equal(rows[0].detail, '详情在这里');
+        assert.equal(rows[0].requestId, sent.requestId);
+        assert.equal(typeof rows[0].at, 'string');
     } finally {
         await host.cleanup();
     }

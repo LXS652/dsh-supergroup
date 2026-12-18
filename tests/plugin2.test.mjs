@@ -13,6 +13,9 @@ const LEAD = 'session-lead';
 const MEMBER = 'session-member-a';
 const OUTSIDER = 'session-outsider';
 
+/** 造宿主 sessionQuery.listSessions() 的返回值形状：{header:{id}, live, persisted}。 */
+const sessionRecords = ids => ids.map(id => ({ header: { id }, live: true, persisted: true }));
+
 /** 额外建一个整体，返回 groupId；解散测试需要和迁移出来的默认组区分'*/
 async function createExtraGroup(host, name) {
     const created = await host.call('ms2_group', { request: JSON.stringify({ action: 'create', name, lead: LEAD, members: [MEMBER] }) }, LEAD);
@@ -31,7 +34,7 @@ async function waitFor(predicate, timeoutMs = 3000) {
 }
 
 /** 造一份落盘名'+ 假宿主；返回注册表、宿主句柄与已注册工具'*/
-async function makeHost({ prompt, selfTest, historyPages, ledgerRecords, controllerDelay = 0, startupReconcileAttempts, startupReconcileIntervalMs, breakLedger = false, eventLogSetup } = {}) {
+async function makeHost({ prompt, selfTest, historyPages, ledgerRecords, controllerDelay = 0, startupReconcileAttempts, startupReconcileIntervalMs, breakLedger = false, eventLogSetup, sessionQuery } = {}) {
     const directory = await mkdtemp(join(tmpdir(), 'ms2-host-'));
     const file = join(directory, 'registry.json');
     let ledgerFile = join(directory, 'tasks.jsonl');
@@ -79,15 +82,44 @@ async function makeHost({ prompt, selfTest, historyPages, ledgerRecords, control
     };
     const on = (event, listener, options) => {
         const entries = listeners.get(event) ?? [];
-        entries.push({ listener, global: options && options.global === true });
+        const entry = { listener, global: options && options.global === true };
+        entries.push(entry);
         listeners.set(event, entries);
+        // 宿主 on() 返回 disposer；热卸载测试需要它真的摘掉监听器。
+        return () => {
+            const index = entries.indexOf(entry);
+            if (index >= 0) entries.splice(index, 1);
+        };
+    };
+    const effects = [];
+    const effect = (fn, label) => {
+        const cleanup = fn();
+        effects.push({ cleanup, label });
+        return () => {
+            if (typeof cleanup === 'function') cleanup();
+        };
+    };
+    let sessionQueryService;
+    if (typeof sessionQuery === 'function') sessionQueryService = { listSessions: sessionQuery };
+    else if (Array.isArray(sessionQuery)) sessionQueryService = { listSessions: async () => sessionQuery };
+    else if (sessionQuery && typeof sessionQuery === 'object') sessionQueryService = sessionQuery;
+    const dispose = () => {
+        for (const item of effects.splice(0).reverse()) {
+            try {
+                if (typeof item.cleanup === 'function') item.cleanup();
+            } catch {
+                // 单个清理失败不影响其余清理；测试只关心可观测结果。
+            }
+        }
     };
     const ctx = {
         tools,
         on,
+        effect,
         get(name) {
             if (name === 'tools') return tools;
             if (name === 'commands') return commands;
+            if (name === 'sessionQuery') return sessionQueryService;
             if (name !== 'sessionController') return undefined;
             controllerPolls += 1;
             if (controllerDelay > 0 && controllerPolls <= controllerDelay) return undefined;
@@ -153,7 +185,7 @@ async function makeHost({ prompt, selfTest, historyPages, ledgerRecords, control
         assert.ok(definition, '命令 ms2 未注');
         return definition.handler({ commandId: 'cmd-1', agent, rawInput, attachments: [], signal: undefined });
     };
-    return { ctx, tools, calls, pageCalls, guards, handlers, commands: commandDefs, runCommand, registry, file, directory, ledgerFile, eventLog: eventLogFile, call, render, emit, emitRaw, cleanup, listeners, toolsRegistry: tools };
+    return { ctx, tools, calls, pageCalls, guards, handlers, definitions, commands: commandDefs, runCommand, registry, file, directory, ledgerFile, eventLog: eventLogFile, call, render, emit, emitRaw, cleanup, listeners, toolsRegistry: tools, effects, dispose };
 }
 
 test('主会话能派工，成员不能；参数校验与拒绝都可读', async () => {
@@ -1083,6 +1115,397 @@ test('ms2_status exposes ledger write failures', async () => {
         });
         assert.ok(data.writeErrors.some(item => item.kind === 'dispatch'), 'dispatch write failure must be visible');
         assert.equal(data.writeErrors[0].groupId, data.groups[0].id);
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('建组：工具通道 lead 省略默认 caller、显式他人被拒；命令层显式 lead 校验存在性', async () => {
+    const present = [LEAD, MEMBER, 'session-panel', 'session-m2'];
+    const host = await makeHost({ sessionQuery: async () => sessionRecords(present) });
+    try {
+        // 工具通道：省略 lead 默认就是调用者本人，并在 data 里回传 caller/lead
+        const created = await host.call('ms2_group', { request: JSON.stringify({ action: 'create', name: '默认主会话组', members: [MEMBER] }) }, 'session-panel');
+        assert.equal(created.status, 'ok', created.summary);
+        const createdData = JSON.parse(created.data);
+        assert.equal(createdData.caller, 'session-panel');
+        assert.equal(createdData.lead, 'session-panel');
+        assert.equal(createdData.lead, 'session-panel');
+
+        // 工具通道：显式传别人当 lead 一律拒绝（防冒充），且不能落盘
+        const spoof = await host.call('ms2_group', { request: JSON.stringify({ action: 'create', name: '冒充组', lead: LEAD, members: [MEMBER] }) }, 'session-panel');
+        assert.equal(spoof.status, 'error');
+        assert.match(spoof.summary, /只能以自己为主会话/);
+        let onDisk = JSON.parse(await readFile(join(host.directory, 'groups.json'), 'utf8'));
+        assert.ok(!onDisk.groups.some(group => group.name === '冒充组'), '被拒时不能落盘');
+        assert.equal(onDisk.groups.find(group => group.name === '默认主会话组').lead, 'session-panel');
+
+        // 状态顶层回传 caller；面板的“我的整体”依赖它
+        const statusPanel = JSON.parse((await host.call('ms2_status', { request: '' }, 'session-panel')).data);
+        assert.equal(statusPanel.caller, 'session-panel');
+        assert.ok(statusPanel.groups.some(group => group.name === '默认主会话组'));
+        assert.ok(!statusPanel.groups.some(group => group.name === '迁移整体'), '不是自己当主会话/成员的整体不可见');
+
+        // 命令层：省略 lead → 默认当前会话
+        const viaCommand = await host.runCommand('create {"name":"面板组","members":["session-m2"]}', { id: 'session-panel' });
+        assert.equal(viaCommand.kind, 'success', viaCommand.text);
+        const commandData = JSON.parse(viaCommand.text);
+        assert.equal(commandData.group.lead, 'session-panel');
+        assert.equal(commandData.caller, 'session-panel');
+        assert.equal(commandData.lead, 'session-panel');
+
+        // 命令层：显式 lead 且目标存在 → 允许（面板/人类代建）
+        const explicit = await host.runCommand('create {"name":"代建组","lead":"session-panel","members":["session-m2"]}', { id: LEAD });
+        assert.equal(explicit.kind, 'success', explicit.text);
+        assert.equal(JSON.parse(explicit.text).group.lead, 'session-panel');
+
+        // 命令层：显式 lead 不存在 → 拒绝，且不落盘
+        const ghost = await host.runCommand('create {"name":"坏组","lead":"session-ghost","members":["session-m2"]}', { id: LEAD });
+        assert.equal(ghost.kind, 'error');
+        assert.match(ghost.text, /LEAD_SESSION_NOT_FOUND/);
+        onDisk = JSON.parse(await readFile(join(host.directory, 'groups.json'), 'utf8'));
+        assert.ok(!onDisk.groups.some(group => group.name === '坏组'), '目标缺失被拒时不能落盘');
+
+        // 命令层：既无 caller 又无 lead → 拒绝
+        const anonymous = await host.runCommand('create {"name":"匿名组","members":["session-m2"]}', {});
+        assert.equal(anonymous.kind, 'error');
+        assert.match(anonymous.text, /无法识别调用会话/);
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('换主与认领：目标缺失被拒，旧主记入 previousLead，无主时旧主可恢复、陌生人不能认领', async () => {
+    const present = new Set([LEAD, MEMBER, 'session-next', 'session-claimant']);
+    const host = await makeHost({ sessionQuery: async () => sessionRecords([...present]) });
+    try {
+        const created = await host.call('ms2_group', { request: JSON.stringify({ action: 'create', name: '换主组', members: [MEMBER] }) }, LEAD);
+        assert.equal(created.status, 'ok', created.summary);
+        const groupId = JSON.parse(created.data).id;
+
+        // 目标缺失：拒绝换主，旧主与 previousLead 都不变
+        const missing = await host.call('ms2_members', { request: JSON.stringify({ group: groupId, request: 'lead session-ghost' }) }, LEAD);
+        assert.equal(missing.status, 'error');
+        assert.match(missing.summary, /LEAD_SESSION_NOT_FOUND/);
+        let view = JSON.parse((await host.call('ms2_status', { request: '' }, LEAD)).data).groups.find(group => group.id === groupId);
+        assert.equal(view.lead, LEAD);
+        assert.equal(view.previousLead, null);
+
+        // 正常换主：旧主 → previousLead，groups.json 同步
+        const changed = await host.call('ms2_members', { request: JSON.stringify({ group: groupId, request: 'lead session-next' }) }, LEAD);
+        assert.equal(changed.status, 'ok', changed.summary);
+        let diskGroup = JSON.parse(await readFile(join(host.directory, 'groups.json'), 'utf8')).groups.find(group => group.id === groupId);
+        assert.equal(diskGroup.lead, 'session-next');
+        assert.equal(diskGroup.previousLead, LEAD);
+
+        // 新主能看到整体；旧主在新主仍存在时不能管理
+        const newLeadStatus = JSON.parse((await host.call('ms2_status', { request: '' }, 'session-next')).data);
+        view = newLeadStatus.groups.find(group => group.id === groupId);
+        assert.equal(view.leadStatus, 'exists');
+        assert.equal(view.previousLead, LEAD);
+        const oldLeadWhileAlive = await host.call('ms2_members', { request: JSON.stringify({ group: groupId, request: 'list' }) }, LEAD);
+        assert.equal(oldLeadWhileAlive.status, 'denied');
+
+        // 当前主会话缺失：上一任主会话可恢复管理（改名），但 dispatch 仍只认当前 lead
+        present.delete('session-next');
+        view = JSON.parse((await host.call('ms2_status', { request: '' }, LEAD)).data).groups.find(group => group.id === groupId);
+        assert.equal(view.leadStatus, 'missing');
+        assert.equal(view.leadMissing, true);
+        assert.equal(view.previousLead, LEAD);
+        const restored = await host.call('ms2_members', { request: JSON.stringify({ group: groupId, request: 'list' }) }, LEAD);
+        assert.equal(restored.status, 'ok', restored.summary);
+        const renamedByPrevious = await host.runCommand(`group rename ${JSON.stringify({ group: groupId, name: '换主组·旧主恢复' })}`, { id: LEAD });
+        assert.equal(renamedByPrevious.kind, 'success', renamedByPrevious.text);
+        const oldDispatch = await host.call('ms2_dispatch', { request: JSON.stringify({ group: groupId, memberId: MEMBER, text: '旧主不能派工' }) }, LEAD);
+        assert.equal(oldDispatch.status, 'denied');
+        assert.equal(host.calls.length, 0, '非当前 lead 不能派工');
+
+        // 旧主走 /ms2 group claim 认领无主整体；旧主（session-next）进 previousLead
+        const claimed = await host.runCommand(`group claim ${groupId}`, { id: LEAD });
+        assert.equal(claimed.kind, 'success', claimed.text);
+        const claimedGroup = JSON.parse(claimed.text).group;
+        assert.equal(claimedGroup.lead, LEAD);
+        assert.equal(claimedGroup.previousLead, 'session-next');
+        diskGroup = JSON.parse(await readFile(join(host.directory, 'groups.json'), 'utf8')).groups.find(group => group.id === groupId);
+        assert.equal(diskGroup.lead, LEAD);
+        assert.equal(diskGroup.previousLead, 'session-next');
+
+        // 整体仍有有效主会话时，陌生会话不能认领（位置参数与 JSON 两种形式都拒绝）
+        const thief = await host.runCommand(`group claim ${groupId}`, { id: 'session-claimant' });
+        assert.equal(thief.kind, 'error');
+        assert.match(thief.text, /GROUP_HAS_LEAD/);
+        const thiefJson = await host.runCommand(`group claim ${JSON.stringify({ group: groupId })}`, { id: 'session-claimant' });
+        assert.equal(thiefJson.kind, 'error');
+        assert.match(thiefJson.text, /GROUP_HAS_LEAD/);
+
+        // 当前主会话经 /ms2 group lead（JSON 形式）换主给存在的会话
+        const changedByCommand = await host.runCommand(`group lead ${JSON.stringify({ group: groupId, lead: 'session-claimant' })}`, { id: LEAD });
+        assert.equal(changedByCommand.kind, 'success', changedByCommand.text);
+        const leadChanged = JSON.parse(changedByCommand.text).group;
+        assert.equal(leadChanged.lead, 'session-claimant');
+        assert.equal(leadChanged.previousLead, LEAD);
+
+        // 旧主再次尝试换主：新主仍存在 → 拒绝；当前主换到不存在的目标 → 拒绝
+        const oldLeadAgain = await host.runCommand(`group lead ${JSON.stringify({ group: groupId, lead: 'session-next' })}`, { id: LEAD });
+        assert.equal(oldLeadAgain.kind, 'error');
+        assert.match(oldLeadAgain.text, /只有该整体主会话/);
+        const ghostTarget = await host.runCommand(`group lead ${JSON.stringify({ group: groupId, lead: 'session-ghost' })}`, { id: 'session-claimant' });
+        assert.equal(ghostTarget.kind, 'error');
+        assert.match(ghostTarget.text, /LEAD_SESSION_NOT_FOUND/);
+
+        // 主会话再次缺失且无上一任可管时，当前会话也可按名字认领无主整体
+        present.delete('session-claimant');
+        const outsiderClaim = await host.runCommand(`group claim ${'换主组·旧主恢复'}`, { id: OUTSIDER });
+        assert.equal(outsiderClaim.kind, 'success', outsiderClaim.text);
+        const outsiderGroup = JSON.parse(outsiderClaim.text).group;
+        assert.equal(outsiderGroup.lead, OUTSIDER);
+        assert.equal(outsiderGroup.previousLead, 'session-claimant');
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('认领：没有 sessionQuery 时主会话状态未知，不能认领仍有主的整体；旧宿主换主仍按旧行为放行', async () => {
+    const host = await makeHost();
+    try {
+        const created = await host.call('ms2_group', { request: JSON.stringify({ action: 'create', name: '未知态组', members: [MEMBER] }) }, LEAD);
+        assert.equal(created.status, 'ok', created.summary);
+        const groupId = JSON.parse(created.data).id;
+
+        const denied = await host.runCommand(`group claim ${groupId}`, { id: OUTSIDER });
+        assert.equal(denied.kind, 'error');
+        assert.match(denied.text, /GROUP_LEAD_STATUS_UNKNOWN/);
+        let diskGroup = JSON.parse(await readFile(join(host.directory, 'groups.json'), 'utf8')).groups.find(group => group.id === groupId);
+        assert.equal(diskGroup.lead, LEAD, '状态未知时不能易主');
+        assert.equal(diskGroup.previousLead, null);
+
+        // 旧宿主没有 sessionQuery：目标存在性未知，不因查不到而误拒换主
+        const changed = await host.runCommand(`group lead ${JSON.stringify({ group: groupId, lead: 'session-next' })}`, { id: LEAD });
+        assert.equal(changed.kind, 'success', changed.text);
+        const changedGroup = JSON.parse(changed.text).group;
+        assert.equal(changedGroup.lead, 'session-next');
+        assert.equal(changedGroup.previousLead, LEAD);
+        diskGroup = JSON.parse(await readFile(join(host.directory, 'groups.json'), 'utf8')).groups.find(group => group.id === groupId);
+        assert.equal(diskGroup.lead, 'session-next');
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('双角色：A 组 lead 同时是 B 组成员时，B 组 deny 生效且 A 组管理仍可用', async () => {
+    const ALPHA = 'session-alpha';
+    const BETA = 'session-beta';
+    const host = await makeHost();
+    try {
+        // ALPHA 是 A 组 lead；同时被 BETA 拉进 B 组当成员（双角色）
+        const a = await host.call('ms2_group', { request: JSON.stringify({ action: 'create', name: 'A组', members: [MEMBER] }) }, ALPHA);
+        assert.equal(a.status, 'ok', a.summary);
+        assert.equal(JSON.parse(a.data).lead, ALPHA);
+        const b = await host.call('ms2_group', { request: JSON.stringify({ action: 'create', name: 'B组', members: [ALPHA] }) }, BETA);
+        assert.equal(b.status, 'ok', b.summary);
+        assert.equal(JSON.parse(b.data).lead, BETA);
+
+        await host.call('ms2_status', { request: '' }, LEAD);
+        const [guard] = host.guards;
+        assert.ok(guard, 'guard 应已注册');
+        const ask = (name, caller) => guard({ name, agent: { id: caller } });
+
+        // 旧实现：在任意组当 lead 就整体提前 return → ALPHA 能过 ms_dispatch / spawn_teammate。
+        // 现在按组分别计算：ALPHA 作为 B 组成员，B 组 deny 列表照常生效。
+        assert.match(String(ask('ms_dispatch', ALPHA)), /MS2_DENIED/);
+        assert.match(String(ask('ms_dispatch', ALPHA)), /coordinator-only/);
+        assert.match(String(ask('spawn_teammate', ALPHA)), /coordinator-only/);
+        assert.match(String(ask('ms_enqueue', ALPHA)), /coordinator-only/);
+        assert.match(String(ask('ms_control', ALPHA)), /coordinator-only/);
+        assert.match(String(ask('ms_spawn', ALPHA)), /coordinator-only/);
+        assert.match(String(ask('ms_retire', ALPHA)), /coordinator-only/);
+
+        // ALPHA 同时是 A 组 lead：ms2_* 管理能力仍按 lead 放行（针对其 lead 的组）
+        assert.equal(ask('ms2_dispatch', ALPHA), undefined);
+        assert.equal(ask('ms2_status', ALPHA), undefined);
+        assert.equal(ask('ms2_group', ALPHA), undefined);
+        assert.equal(ask('ms2_members', ALPHA), undefined);
+        assert.equal(ask('ms2_resolve', ALPHA), undefined);
+        assert.equal(ask('ms2_report', ALPHA), undefined);
+        assert.equal(ask('ms2_notify', ALPHA), undefined);
+        assert.equal(ask('send_message', ALPHA), undefined);
+
+        // 纯成员行为不变：ms2_* 非唤醒工具被拒且带 ms2_report / ms2_notify 提示；跨会话通道仍 coordinator-only
+        assert.match(String(ask('ms2_dispatch', MEMBER)), /MS2_MEMBER_DENIED/);
+        assert.match(String(ask('ms2_dispatch', MEMBER)), /ms2_report/);
+        assert.match(String(ask('ms2_dispatch', MEMBER)), /ms2_notify/);
+        assert.match(String(ask('ms_dispatch', MEMBER)), /coordinator-only/);
+        assert.equal(ask('ms2_report', MEMBER), undefined);
+        assert.equal(ask('ms2_notify', MEMBER), undefined);
+
+        // B 的 lead 不受 A 组成员身份影响；OUTSIDER 完全不受影响
+        assert.equal(ask('ms_dispatch', BETA), undefined);
+        assert.equal(ask('ms2_dispatch', BETA), undefined);
+        assert.equal(ask('ms_dispatch', OUTSIDER), undefined);
+        assert.equal(ask('ms2_dispatch', OUTSIDER), undefined);
+
+        // 功能面：ALPHA 以 A 组 lead 身份派工仍然成功（A 组 lead 能力不被 B 组成员身份夺走）
+        const dispatched = await host.call('ms2_dispatch', { request: JSON.stringify({ group: 'A组', memberId: MEMBER, text: '双角色派工' }) }, ALPHA);
+        assert.equal(dispatched.status, 'ok', dispatched.summary);
+        assert.equal(host.calls.length, 1);
+        assert.equal(host.calls[0].request.sessionId, MEMBER);
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('管理工具描述与成员拒绝文案都指向 ms2_report / ms2_notify', async () => {
+    const host = await makeHost();
+    try {
+        await host.call('ms2_status', { request: '' }, LEAD);
+        const management = ['ms2_status', 'ms2_group', 'ms2_members', 'ms2_dispatch', 'ms2_resolve'];
+        for (const name of management) {
+            const definition = host.definitions.get(name);
+            assert.ok(definition, `${name} 应已注册`);
+            assert.match(definition.description, /仅主会话可用/, `${name} 描述应标明仅主会话可用`);
+            assert.match(definition.description, /ms2_report/, `${name} 描述应提示 ms2_report`);
+            assert.match(definition.description, /ms2_notify/, `${name} 描述应提示 ms2_notify`);
+        }
+        // 换主/认领通道的入口提示要能被模型读到
+        assert.match(host.definitions.get('ms2_group').description, /lead 可省略/);
+        assert.match(host.definitions.get('ms2_members').description, /previousLead/);
+        assert.match(host.definitions.get('ms2_members').description, /claim/);
+
+        const [guard] = host.guards;
+        const ask = (name, caller) => guard({ name, agent: { id: caller } });
+        for (const name of ['ms2_status', 'ms2_group', 'ms2_members', 'ms2_dispatch', 'ms2_resolve', 'ms2_report_v2', 'ms2_anything']) {
+            const verdict = String(ask(name, MEMBER));
+            assert.match(verdict, /MS2_MEMBER_DENIED/, name);
+            assert.match(verdict, /ms2_report/, `${name} 拒绝文案应提示可用工具 ms2_report`);
+            assert.match(verdict, /ms2_notify/, `${name} 拒绝文案应提示可用工具 ms2_notify`);
+        }
+        assert.match(String(ask('', MEMBER)), /无法识别的工具名/, '空工具名仍然拒绝，不放行');
+        assert.match(String(ask('   ', MEMBER)), /无法识别的工具名/, '空白工具名仍然拒绝，不放行');
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('#11 状态与面板：saved 反映 groups.json 真实持久化，wakeSent 记录成功唤醒且失败列表保持为空', async () => {
+    const host = await makeHost();
+    try {
+        const first = JSON.parse((await host.call('ms2_status', { request: '' }, LEAD)).data);
+        assert.equal(first.caller, LEAD);
+        assert.equal(first.groups[0].saved, true, 'load 后 groups.json 已保存');
+        assert.equal(first.groups[0].registrySaved, true);
+        assert.equal(first.groups[0].previousLead, null);
+        assert.equal(first.groups[0].leadStatus, 'unknown', '无 sessionQuery 时不误报缺失');
+        assert.equal(first.groups[0].leadMissing, false);
+        assert.deepEqual(first.wakeSent, []);
+        assert.deepEqual(first.wakeEvents, []);
+
+        const groupId = await createExtraGroup(host, '落盘状态组');
+        const renamed = await host.runCommand(`group rename ${JSON.stringify({ group: groupId, name: '落盘状态组·改' })}`, { id: LEAD });
+        assert.equal(renamed.kind, 'success', renamed.text);
+        const panel = await host.runCommand('panel', { id: LEAD });
+        assert.equal(panel.kind, 'success', panel.text);
+        const panelData = JSON.parse(panel.text);
+        const panelGroup = panelData.groups.find(group => group.id === groupId);
+        assert.equal(panelGroup.name, '落盘状态组·改');
+        assert.equal(panelGroup.saved, true, '改名落盘后 saved 必须为 true');
+        assert.equal(panelGroup.previousLead, null);
+        assert.equal(panelGroup.leadStatus, 'unknown');
+        assert.equal(panelGroup.leadMissing, false);
+        assert.ok(Array.isArray(panelData.wakeSent));
+
+        // 成功唤醒落账 wake-sent：上报完成 → 唤醒 lead → 成功回执进 ms2_status.wakeSent
+        const dispatched = await host.call('ms2_dispatch', { request: JSON.stringify({ group: groupId, memberId: MEMBER, text: '回执测试' }) }, LEAD);
+        assert.equal(dispatched.status, 'ok', dispatched.summary);
+        const requestId = host.calls[0].request.requestId;
+        const reported = await host.call('ms2_report', { request: JSON.stringify({ status: 'completed', summary: '回执完成', detail: 'ok', requestId }) }, MEMBER);
+        assert.equal(reported.status, 'ok', reported.summary);
+
+        let sent;
+        await waitFor(async () => {
+            const status = await host.call('ms2_status', { request: '' }, LEAD);
+            const wakeSent = JSON.parse(status.data).wakeSent;
+            sent = Array.isArray(wakeSent) ? wakeSent.find(item => item.taskRequestId === requestId) : undefined;
+            return sent !== undefined;
+        });
+        assert.equal(sent.wakeKind, 'report');
+        assert.equal(sent.outcome, 'sent');
+        assert.equal(sent.groupId, groupId);
+        assert.equal(sent.groupName, '落盘状态组·改');
+        assert.equal(sent.taskRequestId, requestId);
+        assert.equal(sent.memberSessionId, MEMBER);
+        assert.equal(sent.requestId, `ms-wake-${requestId}-completed`);
+        assert.equal(sent.summary, '回执完成');
+
+        const afterReport = JSON.parse((await host.call('ms2_status', { request: '' }, LEAD)).data);
+        assert.deepEqual(afterReport.wakeEvents, [], '“通知与唤醒失败”列表不应混入成功回执');
+        const ledgerRows = (await readFile(host.ledgerFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+        const sentRow = ledgerRows.find(row => row.kind === 'wake-sent');
+        assert.ok(sentRow, 'tasks.jsonl 应有 wake-sent 行');
+        assert.equal(sentRow.wakeKind, 'report');
+        assert.equal(sentRow.outcome, 'sent');
+        assert.equal(sentRow.groupId, groupId);
+        assert.equal(sentRow.requestId, `ms-wake-${requestId}-completed`);
+        assert.equal(sentRow.taskRequestId, requestId);
+        assert.equal(sentRow.memberSessionId, MEMBER);
+        assert.equal(sentRow.summary, '回执完成');
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('#13 热卸载：摘掉监听、释放实例锁，删数据目录后事件不再重建目录', async () => {
+    const host = await makeHost();
+    try {
+        await host.call('ms2_status', { request: '' }, LEAD);
+        assert.equal(host.listeners.get('session/event').length, 1);
+        const listener = host.listeners.get('session/event')[0].listener;
+        const lockPath = join(host.directory, '.instance.lock');
+        assert.equal(existsSync(lockPath), true, '实例锁应在运行期存在');
+        assert.ok(host.effects.length >= 2, '实例锁与事件监听都应注册 effect');
+
+        host.dispose();
+        assert.equal(host.listeners.get('session/event').length, 0, '卸载后监听器必须被摘掉');
+        assert.equal(host.effects.length, 0);
+        assert.equal(existsSync(lockPath), false, '卸载后实例锁要释放');
+
+        await rm(host.directory, { recursive: true, force: true });
+        assert.equal(existsSync(host.directory), false);
+
+        // 即使宿主把已排队的事件直接递给旧 listener，disposed 也必须让归集静默退出
+        listener({ id: MEMBER }, { type: 'turn/end', data: { turn: 9, reason: { kind: 'completed' } } });
+        host.emit(MEMBER, { type: 'turn/end', data: { turn: 10, reason: { kind: 'completed' } } });
+        await new Promise(resolve => setTimeout(resolve, 40));
+        assert.equal(existsSync(host.directory), false, '卸载后事件不能重建数据目录');
+    } finally {
+        await host.cleanup();
+    }
+});
+
+test('#13 热卸载：在途唤醒在卸载后才成功，onSuccess 也不重建数据目录', async () => {
+    let releaseWake;
+    const host = await makeHost({
+        prompt: (request) => {
+            if (typeof request.requestId === 'string' && request.requestId.startsWith('ms-wake-')) {
+                return new Promise(resolve => { releaseWake = resolve; });
+            }
+            return { accepted: true };
+        }
+    });
+    try {
+        const dispatched = await host.call('ms2_dispatch', { request: JSON.stringify({ memberId: MEMBER, text: '迟到唤醒' }) }, LEAD);
+        assert.equal(dispatched.status, 'ok', dispatched.summary);
+        const requestId = host.calls[0].request.requestId;
+        const reported = await host.call('ms2_report', { request: JSON.stringify({ status: 'completed', summary: '完成', requestId }) }, MEMBER);
+        assert.equal(reported.status, 'ok', reported.summary);
+        await waitFor(() => typeof releaseWake === 'function');
+
+        host.dispose();
+        await rm(host.directory, { recursive: true, force: true });
+        assert.equal(existsSync(host.directory), false);
+
+        releaseWake({ accepted: true });
+        await new Promise(resolve => setTimeout(resolve, 60));
+        assert.equal(existsSync(host.directory), false, '卸载后迟到的唤醒成功回执不能写账本重建数据目录');
     } finally {
         await host.cleanup();
     }

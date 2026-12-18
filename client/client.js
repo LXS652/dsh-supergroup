@@ -156,7 +156,7 @@ window.__ModuleLoader__.load({
             }
         }
 
-        function GroupCard({ group, byId, sessions, wakeEvents, onOpen, onDissolve, onRename, onUpdateMembers }) {
+        function GroupCard({ group, byId, sessions, wakeEvents, currentSessionId, onOpen, onDissolve, onRename, onUpdateMembers, onClaim }) {
             const members = Array.isArray(group.members) ? group.members : [];
             const sessionRows = Array.isArray(sessions) ? sessions : [];
             const wakeFailedCount = Array.isArray(wakeEvents)
@@ -170,6 +170,7 @@ window.__ModuleLoader__.load({
             const [draftMembers, setDraftMembers] = React.useState(members.map((member) => member.sessionId));
             const [editBusy, setEditBusy] = React.useState(false);
             const [editError, setEditError] = React.useState('');
+            const [claimBusy, setClaimBusy] = React.useState(false);
 
             const beginEdit = () => {
                 setConfirming(false);
@@ -238,11 +239,32 @@ window.__ModuleLoader__.load({
                 }
             };
 
+            /** 无主整体认领：是否真的无主由命令层 sessionQuery 核验，前端只提供入口。 */
+            const requestClaim = async () => {
+                if (typeof onClaim !== 'function') { setFailure('当前面板不支持认领'); return; }
+                setClaimBusy(true);
+                setFailure('');
+                try {
+                    await onClaim(group);
+                } catch (error) {
+                    setFailure(String((error && error.message) || error));
+                } finally {
+                    setClaimBusy(false);
+                }
+            };
+
             const dissolveStyle = confirming
                 ? { ...S.button, color: 'var(--dsw-alias-color-danger, #d33)', borderColor: 'currentColor' }
                 : S.button;
 
             const selectable = sessionRows.filter((item) => item.sessionId !== group.lead);
+            // 当前主会话缺失（或为空）才显示认领；也允许上一任主会话在状态未知时尝试，由命令层裁决。
+            const claimable = typeof onClaim === 'function' && (
+                group.leadMissing === true
+                || typeof group.lead !== 'string'
+                || group.lead === ''
+                || (typeof group.previousLead === 'string' && group.previousLead !== '' && group.previousLead === currentSessionId)
+            );
 
             return h('div', { style: { ...S.card, marginBottom: 8 } },
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
@@ -265,17 +287,24 @@ window.__ModuleLoader__.load({
                         }, `唤醒失败 ${wakeFailedCount}`)
                         : null,
                     h('span', { style: { flex: 1 } }),
+                    claimable ? h('button', {
+                        type: 'button',
+                        style: S.primary,
+                        disabled: busy || editBusy || claimBusy,
+                        title: '当前主会话缺失时，把主会话换成当前会话；由命令层核验是否真的无主',
+                        onClick: () => void requestClaim()
+                    }, claimBusy ? '认领中…' : '认领') : null,
                     h('button', {
                         type: 'button',
                         style: S.button,
-                        disabled: busy || editBusy,
+                        disabled: busy || editBusy || claimBusy,
                         title: '改名或调整执行会话，不影响任何会话本身',
                         onClick: beginEdit
                     }, editing ? '编辑中…' : '编辑'),
                     h('button', {
                         type: 'button',
                         style: dissolveStyle,
-                        disabled: busy || editBusy,
+                        disabled: busy || editBusy || claimBusy,
                         title: '只删除整体登记，不删除任何会话',
                         onClick: () => void requestDissolve()
                     }, busy ? '解散中…' : (confirming ? `再次点击确认解散「${group.name}」（${members.length + 1} 个会话）` : '解散'))
@@ -323,6 +352,12 @@ window.__ModuleLoader__.load({
                     }, sessionTitle(group.lead, byId)),
                     h('span', { style: S.dim }, ` · ${shortId(group.lead)}`)
                 ),
+                typeof group.previousLead === 'string' && group.previousLead !== ''
+                    ? h('div', { style: { ...S.dim, marginTop: 2 } },
+                        '上一任主会话：',
+                        sessionTitle(group.previousLead, byId),
+                        h('span', { style: S.dim }, ` · ${shortId(group.previousLead)}`))
+                    : null,
                 members.length === 0 ? null : h('div', { style: { ...S.dim, marginTop: 4 } },
                     '执行：',
                     members.map((member, index) => h('span', { key: member.sessionId, title: member.sessionId },
@@ -350,6 +385,7 @@ window.__ModuleLoader__.load({
 
             const [groups, setGroups] = React.useState([]);
             const [wakeEvents, setWakeEvents] = React.useState([]);
+            const [lock, setLock] = React.useState(null);
             const [error, setError] = React.useState('');
             const [busy, setBusy] = React.useState(false);
             const [foldBatch, setFoldBatch] = React.useState(true);
@@ -390,6 +426,8 @@ window.__ModuleLoader__.load({
                     const value = await runCommand(ctx, targetId, '/ms2 panel', true);
                     setGroups(Array.isArray(value.groups) ? value.groups : []);
                     setWakeEvents(Array.isArray(value.wakeEvents) ? value.wakeEvents : []);
+                    // 单实例锁：另一个宿主持有锁或锁创建失败时，本窗口只显示提示，不启用群组管理。
+                    setLock(value.lock && value.lock.busy === true ? value.lock : null);
                     setError('');
                 } catch (failure) {
                     setError(String((failure && failure.message) || failure));
@@ -458,6 +496,15 @@ window.__ModuleLoader__.load({
                 await refresh();
             };
 
+            /** 认领无主整体：命令投到当前打开会话，由命令层用 sessionQuery 核验主会话确实缺失。 */
+            const claim = async (group) => {
+                if (!targetId) throw new Error('没有可用的会话上下文');
+                await runCommand(ctx, targetId, `/ms2 group claim ${JSON.stringify({ group: group.id })}`, false);
+                await refresh();
+            };
+
+            const locked = lock !== null;
+
             const sessionRows = (rows, onPick) => rows.map((item) => h('div', { key: item.sessionId, style: S.row, title: item.sessionId },
                 onPick(item),
                 h('span', { title: item.sessionId, style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.title),
@@ -484,6 +531,23 @@ window.__ModuleLoader__.load({
                     ),
                     h('button', { type: 'button', style: S.button, disabled: busy, onClick: () => void refresh() }, busy ? '读取中…' : '刷新')
                 ),
+                locked ? h('div', {
+                    role: 'alert',
+                    style: {
+                        ...S.error,
+                        margin: '0 0 8px',
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        border: '1px solid var(--dsw-alias-color-warning, #c90)',
+                        background: 'rgba(204, 153, 0, 0.12)',
+                        color: 'inherit'
+                    }
+                },
+                    h('strong', null, '单实例锁：'),
+                    lock.message || '另一个 DSH 宿主正在使用同一份 supergroup 数据；本窗口未启用工具与事件归集',
+                    h('span', { style: S.dim }, `（pid: ${lock.pid === null || lock.pid === undefined ? '未知' : lock.pid}）`),
+                    h('div', { style: { ...S.dim, marginTop: 4 } }, '本窗口只读：工具、事件归集与群组管理都未启用；请到持有锁的宿主窗口操作，或关闭它后点「刷新」。')
+                ) : null,
                 error === '' ? null : h('div', { style: S.error }, error),
                 h('div', { style: S.columns },
                     h('section', null,
@@ -525,20 +589,28 @@ window.__ModuleLoader__.load({
                         h('div', { style: { ...S.bar, marginBottom: 8 } },
                             h('h3', { style: { ...S.sectionTitle, margin: 0 } }, '已有整体'),
                             h('span', { style: { flex: 1 } }),
-                            h('button', { type: 'button', style: S.primary, onClick: () => { setWizard(true); setStep(1); setLead(''); setMembers([]); setName(''); setError(''); } }, '创建一个整体')
+                            h('button', {
+                                type: 'button',
+                                style: S.primary,
+                                disabled: locked,
+                                title: locked ? '本窗口未启用工具与事件归集，不能创建整体' : '创建一个整体',
+                                onClick: () => { setWizard(true); setStep(1); setLead(''); setMembers([]); setName(''); setError(''); }
+                            }, '创建一个整体')
                         ),
                         groups.length === 0
-                            ? h('div', { style: S.dim }, '还没有整体。点「创建一个整体」。')
+                            ? h('div', { style: S.dim }, locked ? '本窗口未加载整体（单实例锁被其他宿主持有或创建失败）。' : '还没有整体。点「创建一个整体」。')
                             : groups.map((group) => h(GroupCard, {
                                 key: group.id,
                                 group,
                                 byId,
                                 sessions: wizardSessions,
                                 wakeEvents,
+                                currentSessionId: targetId,
                                 onOpen: open,
                                 onDissolve: dissolve,
                                 onRename: rename,
-                                onUpdateMembers: updateMembers
+                                onUpdateMembers: updateMembers,
+                                onClaim: claim
                             })),
                         h('div', { style: { ...S.card, marginTop: 8 } },
                             h('div', { style: { ...S.bar, marginBottom: 6 } },
@@ -557,7 +629,7 @@ window.__ModuleLoader__.load({
                                     h('span', { style: { ...S.error, fontSize: 11 } }, event.code || event.outcome || '')
                                 ))
                         ),
-                        wizard ? h('div', { style: S.wizard },
+                        wizard && !locked ? h('div', { style: S.wizard },
                             h('div', { style: { fontWeight: 600, marginBottom: 8 } },
                                 step === 1 ? '第 1 步：选主会话' : step === 2 ? '第 2 步：选执行会话' : '第 3 步：给整体命名'),
                             step === 1

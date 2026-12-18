@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { Coordinator } from '../src/core/coordinator.mjs';
 import { SessionRegistry } from '../src/core/registry.mjs';
 import { DeliveryChannel, ResultTracker } from '../src/core/delivery.mjs';
-import { TaskLedger } from '../src/core/ledger.mjs';
+import { TaskLedger, rebuildTasks } from '../src/core/ledger.mjs';
 
 function setup({ prompt, ledger } = {}) {
     const registry = new SessionRegistry({
@@ -185,4 +185,193 @@ test('对账复核：provisional completed 被 turn/end 证据升级为 verified
     assert.equal(task.provisional, false);
     assert.equal(task.verified, true);
     assert.equal(task.result, '实际完成文本');
+});
+
+/** 模拟一张工单对应的完整回合：锚点 user/message → turn/start → assistant/message → turn/end。 */
+function turnEvents(requestId, turn, { text = '', reason = 'completed' } = {}) {
+    const events = [
+        { type: 'user/message', data: { turn, source: { kind: 'user', rpcId: requestId } } },
+        { type: 'turn/start', data: { turn } }
+    ];
+    if (text.length > 0) {
+        events.push({
+            type: 'assistant/message',
+            data: { turn, message: { content: [{ type: 'text', text }] } }
+        });
+    }
+    events.push({ type: 'turn/end', data: { turn, reason } });
+    return events;
+}
+
+test('blocked 上报后同回合 turn/end(completed) 不得翻盘：内存、重放、对账都保持 needs_human', async () => {
+    const ledger = new TaskLedger();
+    const coordinator = setup({ ledger });
+    await deliver(coordinator, 'session-member-a', 'r-block-1');
+    const reported = await report(coordinator, { requestId: 'r-block-1', status: 'blocked', summary: '缺少写权限，需要人工处理' });
+    assert.equal(reported.taskState, 'needs_human');
+    // 成员上报 blocked 之后，同一回合随后正常收尾；tracker 已放弃跟踪，turn/end 不得把它结算成 completed。
+    for (const event of turnEvents('r-block-1', 3, { text: '顺手把能做的做了', reason: 'completed' })) {
+        coordinator.observe('session-member-a', event);
+    }
+    const task = taskOf(coordinator, 'r-block-1');
+    assert.equal(task.state, 'needs_human');
+    assert.equal(task.reason, 'member_blocked');
+    assert.equal(task.result, '缺少写权限，需要人工处理');
+    assert.equal(task.provisional, false);
+    assert.equal(task.verified, false);
+    await coordinator.flush();
+
+    const records = await ledger.load();
+    assert.equal(records.filter(record => record.kind === 'settled').length, 0, 'blocked 后不得写 settled');
+    // 账本重放：即使账本里混入一条旧版本写下的 settled(completed)，也不得覆盖 needs_human。
+    const forged = [
+        ...records,
+        {
+            at: new Date().toISOString(),
+            kind: 'settled',
+            requestId: 'r-block-1',
+            state: 'completed',
+            turn: 3,
+            result: '顺手把能做的做了',
+            reason: 'completed'
+        }
+    ];
+    const rebuilt = rebuildTasks(forged).get('r-block-1');
+    assert.equal(rebuilt.state, 'needs_human');
+    assert.equal(rebuilt.reason, 'member_blocked');
+    assert.equal(rebuilt.result, '缺少写权限，需要人工处理');
+    assert.equal(rebuilt.verified, false);
+
+    // 对账也不能绕开 needs_human：有完整 completed 历史也只回 skipped。
+    const reconciled = await coordinator.reconcileFromHistory('r-block-1', turnEvents('r-block-1', 3, { text: '顺手把能做的做了' }));
+    assert.equal(reconciled.state, 'skipped');
+    assert.equal(taskOf(coordinator, 'r-block-1').state, 'needs_human');
+
+    // 人工裁决仍可接受，采用成员上报的结论与摘要。
+    const resolved = coordinator.resolveHuman('r-block-1', 'accept');
+    assert.equal(resolved.state, 'completed');
+    assert.equal(resolved.reason, 'human_accepted');
+    assert.equal(resolved.result, '缺少写权限，需要人工处理');
+    assert.equal(resolved.resolvedBy, 'human');
+});
+
+test('failed 上报后同回合 turn/end(completed) 不得翻盘：内存与重放都保持 failed', async () => {
+    const ledger = new TaskLedger();
+    const coordinator = setup({ ledger });
+    await deliver(coordinator, 'session-member-a', 'r-fail-1');
+    const reported = await report(coordinator, { requestId: 'r-fail-1', status: 'failed', summary: '命令报错：exit 1' });
+    assert.equal(reported.taskState, 'failed');
+    for (const event of turnEvents('r-fail-1', 5, { text: '最后一条输出', reason: 'completed' })) {
+        coordinator.observe('session-member-a', event);
+    }
+    const task = taskOf(coordinator, 'r-fail-1');
+    assert.equal(task.state, 'failed');
+    assert.equal(task.reason, 'member_failed');
+    assert.equal(task.provisional, false);
+    assert.equal(task.verified, false);
+    assert.equal(task.result, '命令报错：exit 1');
+    await coordinator.flush();
+
+    const records = await ledger.load();
+    assert.equal(records.filter(record => record.kind === 'settled').length, 0);
+    const forged = [
+        ...records,
+        {
+            at: new Date().toISOString(),
+            kind: 'settled',
+            requestId: 'r-fail-1',
+            state: 'completed',
+            turn: 5,
+            result: '最后一条输出',
+            reason: 'completed'
+        }
+    ];
+    const rebuilt = rebuildTasks(forged).get('r-fail-1');
+    assert.equal(rebuilt.state, 'failed');
+    assert.equal(rebuilt.reason, 'member_failed');
+    assert.equal(rebuilt.verified, false);
+    assert.equal(rebuilt.result, '命令报错：exit 1');
+
+    // failed 不是待人工事项：对账跳过、人工不能 accept、另一次上报也翻不了案。
+    const reconciled = await coordinator.reconcileFromHistory('r-fail-1', turnEvents('r-fail-1', 5, { text: '最后一条输出' }));
+    assert.equal(reconciled.state, 'skipped');
+    assert.throws(() => coordinator.resolveHuman('r-fail-1', 'accept'), /COORDINATOR_NOT_NEEDS_HUMAN/);
+    await assert.rejects(
+        () => report(coordinator, { requestId: 'r-fail-1', status: 'completed', summary: '其实完成了' }),
+        /REPORT_CONFLICT/
+    );
+    assert.equal(taskOf(coordinator, 'r-fail-1').state, 'failed');
+    assert.equal(taskOf(coordinator, 'r-fail-1').result, '命令报错：exit 1');
+    await coordinator.flush();
+    assert.equal((await ledger.load()).filter(record => record.kind === 'settled').length, 0);
+});
+
+test('对账遇到 aborted：delivered 工单降为 uncertain 并留证，不写 failed 结算；completed 历史仍可收敛', async () => {
+    const ledger = new TaskLedger();
+    const coordinator = setup({ ledger });
+    await deliver(coordinator, 'session-member-a', 'r-abort-reconcile');
+    const abortedEvents = turnEvents('r-abort-reconcile', 9, { text: '只写了一半', reason: 'aborted' });
+    const outcome = await coordinator.reconcileFromHistory('r-abort-reconcile', abortedEvents);
+    assert.equal(outcome.state, 'uncertain');
+    const task = taskOf(coordinator, 'r-abort-reconcile');
+    assert.equal(task.state, 'uncertain');
+    assert.equal(task.reason, 'turn-aborted');
+    assert.equal(task.turn, 9);
+    assert.equal(task.result, '只写了一半');
+    assert.equal(task.provisional, false);
+    assert.equal(task.verified, false);
+    assert.equal(coordinator.outstanding().length, 1);
+    assert.equal(coordinator.recoveryPlan().length, 1);
+    await coordinator.flush();
+    const records = await ledger.load();
+    assert.equal(records.filter(record => record.kind === 'settled').length, 0, 'aborted 不得写 settled');
+    const uncertain = records.filter(record => record.kind === 'uncertain');
+    assert.equal(uncertain.length, 1);
+    assert.equal(uncertain[0].requestId, 'r-abort-reconcile');
+    assert.equal(uncertain[0].reason, 'turn-aborted');
+    assert.equal(uncertain[0].turn, 9);
+    assert.equal(uncertain[0].result, '只写了一半');
+
+    // 同一份 aborted 历史再次对账：不能自动收敛成 completed 或 failed。
+    const again = await coordinator.reconcileFromHistory('r-abort-reconcile', abortedEvents);
+    assert.equal(again.state, 'unconfirmed');
+    assert.equal(taskOf(coordinator, 'r-abort-reconcile').state, 'uncertain');
+    assert.equal((await ledger.load()).filter(record => record.kind === 'settled').length, 0);
+    await coordinator.flush();
+
+    // 历史出现完整 completed 证据后，uncertain 仍可自动收敛为 verified completed。
+    const settled = await coordinator.reconcileFromHistory('r-abort-reconcile', turnEvents('r-abort-reconcile', 9, { text: '最终完成了', reason: 'completed' }));
+    assert.equal(settled.state, 'settled');
+    const done = taskOf(coordinator, 'r-abort-reconcile');
+    assert.equal(done.state, 'completed');
+    assert.equal(done.provisional, false);
+    assert.equal(done.verified, true);
+    assert.equal(done.result, '最终完成了');
+    // 收敛前的 uncertain 来源仍保留为证据；完成原因单独记。
+    assert.equal(done.reason, 'turn-aborted');
+    assert.equal(done.priorReason, 'turn-aborted');
+    assert.equal(done.settlementReason, 'completed');
+    const settledRows = (await ledger.load()).filter(record => record.kind === 'settled');
+    assert.equal(settledRows.length, 1);
+    assert.equal(settledRows[0].reason, 'turn-aborted');
+    assert.equal(settledRows[0].priorReason, 'turn-aborted');
+    assert.equal(settledRows[0].settlementReason, 'completed');
+    assert.equal(settledRows[0].state, 'completed');
+});
+
+test('对账遇到 aborted 但历史里没有该回合：仍是 missing，不算成员失败', async () => {
+    const ledger = new TaskLedger();
+    const coordinator = setup({ ledger });
+    await deliver(coordinator, 'session-member-a', 'r-abort-missing');
+    // 只有别的工单的 aborted 回合。
+    const otherEvents = turnEvents('r-other', 2, { text: '别的任务', reason: 'aborted' });
+    const outcome = await coordinator.reconcileFromHistory('r-abort-missing', otherEvents);
+    assert.equal(outcome.state, 'missing');
+    const task = taskOf(coordinator, 'r-abort-missing');
+    assert.equal(task.state, 'delivered');
+    assert.notEqual(task.verified, true);
+    await coordinator.flush();
+    const records = await ledger.load();
+    assert.equal(records.filter(record => record.kind === 'settled').length, 0);
+    assert.equal(records.filter(record => record.kind === 'uncertain').length, 0);
 });

@@ -145,3 +145,71 @@ test('损坏的整体文件宁可报错，也不静默清空名单', async () =>
         await rm(directory, { recursive: true, force: true });
     }
 });
+
+test('previousLead：旧文件无字段可加载、默认 null，落盘往返保留，内存改动让 saved 变 false', async () => {
+    const directory = await scratch();
+    try {
+        const file = join(directory, 'groups.json');
+        // 旧版 groups.json：group 对象里根本没有 previousLead 字段。
+        await writeFile(file, JSON.stringify({
+            version: 2,
+            groups: [{
+                id: 'g-legacy',
+                name: '旧整体',
+                lead: LEAD,
+                members: [{ sessionId: MEMBER, label: MEMBER, roleClass: 'assistant', tools: [] }]
+            }]
+        }), 'utf8');
+
+        const store = await GroupsStore.load(file);
+        assert.equal(store.get('g-legacy').previousLead, null, '旧文件缺字段按 null 读入');
+        assert.equal(store.get('g-legacy').toJSON().previousLead, null);
+        assert.equal(store.saved, true, 'load 后与磁盘一致');
+
+        // 模拟换主后由 plugin 层写入 previousLead。
+        store.get('g-legacy').previousLead = 'session-old-lead';
+        assert.equal(store.saved, false, '只改内存未保存 → saved=false');
+        await store.save();
+        assert.equal(store.saved, true, 'save 成功后 saved=true');
+
+        const reloaded = await GroupsStore.load(file);
+        assert.equal(reloaded.get('g-legacy').previousLead, 'session-old-lead', 'previousLead 落盘往返保留');
+        assert.equal(reloaded.get('g-legacy').toJSON().previousLead, 'session-old-lead');
+        assert.equal(reloaded.saved, true);
+    } finally {
+        await rm(directory, { recursive: true, force: true });
+    }
+});
+
+test('saved：load 后 true；create/内存改动未保存为 false；save 及 rename/updateMembers/remove 落盘后为 true', async () => {
+    const directory = await scratch();
+    try {
+        const file = join(directory, 'groups.json');
+        const first = await GroupsStore.load(file);
+        assert.equal(first.saved, true, '空仓库 load 后即与磁盘一致');
+
+        const created = first.create({ name: '团队 A', lead: LEAD, members: [MEMBER] });
+        assert.equal(first.saved, false, 'create 只改内存，save 前不能谎报已落盘');
+        await first.save();
+        assert.equal(first.saved, true, 'save 成功后为 true');
+
+        // 内存里的未落盘改动（例如换主时由 plugin 层写 previousLead）必须让 saved 变 false。
+        created.previousLead = 'session-old-lead';
+        assert.equal(first.saved, false, '内存有未保存改动 → saved=false');
+        await first.save();
+        assert.equal(first.saved, true);
+
+        await first.rename(created.id, '团队 A 改名');
+        assert.equal(first.saved, true, 'rename 内部落盘后为 true');
+        await first.updateMembers(created.id, [MEMBER, OTHER]);
+        assert.equal(first.saved, true, 'updateMembers 内部落盘后为 true');
+        await first.remove(created.id);
+        assert.equal(first.saved, true, 'remove 内部落盘后为 true');
+
+        const fresh = await GroupsStore.load(file);
+        assert.equal(fresh.saved, true);
+        assert.equal(fresh.list().length, 0);
+    } finally {
+        await rm(directory, { recursive: true, force: true });
+    }
+});

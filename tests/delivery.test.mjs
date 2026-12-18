@@ -1,7 +1,7 @@
 /** 投递与归集单测：请求形状、幂等、错误映射、按 rpcId 找回结果。 */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DeliveryChannel, REPORT_HINT, buildPromptRequest, locateResult, ResultTracker, visibleText } from '../src/core/delivery.mjs';
+import { ABORTED_TURN_REASON, DeliveryChannel, REPORT_HINT, buildPromptRequest, locateResult, normalizeReason, ResultTracker, visibleText } from '../src/core/delivery.mjs';
 
 /** 造一条最简 session/event。 */
 function event(type, data) {
@@ -162,4 +162,50 @@ test('end-to-end：模拟宿主 prompt + 事件流，accepted 不等于完成', 
     for (const item of events.slice(-2)) settled = settled.concat(tracker.observe('s1', item));
     assert.equal(settled.length, 1);
     assert.equal(settled[0].text, '完成');
+});
+
+test('回合被中止：归集层保留 aborted 原始 reason 与已产出的部分文本，不抹掉证据', () => {
+    assert.equal(ABORTED_TURN_REASON, 'aborted');
+    assert.equal(normalizeReason('aborted'), 'aborted');
+    assert.equal(normalizeReason({ kind: 'aborted' }), 'aborted');
+    assert.equal(normalizeReason('error'), 'error');
+    assert.equal(normalizeReason('completed'), 'completed');
+
+    const events = [
+        event('turn/start', { turn: 8 }),
+        event('user/message', { source: { kind: 'user', rpcId: 'r-abort-1' } }),
+        event('assistant/message', { turn: 8, message: { content: [{ type: 'text', text: '做到一半的结论' }] } }),
+        event('turn/end', { turn: 8, reason: { kind: 'aborted' } })
+    ];
+    assert.deepEqual(locateResult(events, 'r-abort-1'), {
+        state: 'failed',
+        turn: 8,
+        text: '做到一半的结论',
+        reason: 'aborted'
+    });
+
+    // 没有任何可见输出就被中止：文本为空，但仍要带上 aborted 证据。
+    const silent = [
+        event('user/message', { source: { kind: 'user', rpcId: 'r-abort-2' } }),
+        event('turn/start', { turn: 2 }),
+        event('turn/end', { turn: 2, reason: 'aborted' })
+    ];
+    assert.deepEqual(locateResult(silent, 'r-abort-2'), { state: 'failed', turn: 2, text: '', reason: 'aborted' });
+
+    // 真正的错误回合（reason=error）不能被当成 aborted。
+    const errored = events.map(item => (item.type === 'turn/end' ? event('turn/end', { turn: 8, reason: 'error' }) : item));
+    assert.equal(locateResult(errored, 'r-abort-1').reason, 'error');
+
+    // 增量归集：aborted 的 turn/end 也要结算出原始 reason，并清掉在途条目。
+    const tracker = new ResultTracker();
+    tracker.track('r-abort-1', 's1');
+    let settled = [];
+    for (const item of events) settled = settled.concat(tracker.observe('s1', item));
+    assert.equal(settled.length, 1);
+    assert.equal(settled[0].requestId, 'r-abort-1');
+    assert.equal(settled[0].state, 'failed');
+    assert.equal(settled[0].reason, 'aborted');
+    assert.equal(settled[0].turn, 8);
+    assert.equal(settled[0].text, '做到一半的结论');
+    assert.equal(tracker.outstanding().length, 0);
 });

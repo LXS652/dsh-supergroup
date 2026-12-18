@@ -6,7 +6,7 @@
  * 成员合法性仍然复用 SessionRegistry 的校验，不另写一套。
  */
 import { readFile, writeFile, rename } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { SessionRegistry, plainRecord } from './registry.mjs';
 
 const VERSION = 2;
@@ -14,6 +14,14 @@ const NAME_PATTERN = /^[\p{L}\p{N}_.\- ·]{1,40}$/u;
 const MAX_GROUPS = 50;
 /** 一个整体的执行会话上限；创建与后续改成员共用同一口径。 */
 const MAX_GROUP_MEMBERS = 8;
+
+/** 持久化内容指纹：只用于判断“内存里的整体登记是否还有未落盘改动”。 */
+function groupsFingerprint(groups) {
+    return createHash('sha256')
+        .update(JSON.stringify(groups), 'utf8')
+        .digest('hex')
+        .slice(0, 16);
+}
 
 /** 校验整体名：允许中英文、数字与少量分隔符，拒绝换行与控制字符。 */
 export function normalizeGroupName(raw) {
@@ -27,7 +35,7 @@ export function normalizeGroupName(raw) {
 export class Group {
     #registry;
 
-    constructor({ id, name, registry, migrated = false }) {
+    constructor({ id, name, registry, migrated = false, previousLead = null }) {
         if (typeof id !== 'string' || id.length === 0) throw new Error('GROUP_INVALID_ID');
         this.id = id;
         this.name = normalizeGroupName(name);
@@ -35,6 +43,9 @@ export class Group {
         // 只有从旧版 registry.json 迁来的整体才认领“还没有 groupId”的历史工单。
         // 该标记必须落盘，否则重启后 id 会变、标记会丢，恢复链就断了。
         this.migrated = migrated === true;
+        // 上一任主会话：换主时记下旧主，当前主会话缺失时它可恢复管理 / 认领。
+        // 旧 groups.json 没有这个字段，读入时按 null 处理，不报错。
+        this.previousLead = typeof previousLead === 'string' && previousLead.length > 0 ? previousLead : null;
     }
 
     get registry() {
@@ -47,6 +58,7 @@ export class Group {
             id: this.id,
             name: this.name,
             lead: snapshot.lead,
+            previousLead: this.previousLead,
             migrated: this.migrated,
             members: snapshot.members.map(member => ({
                 sessionId: member.sessionId,
@@ -65,6 +77,7 @@ export class Group {
 export class GroupsStore {
     #file;
     #groups = new Map();
+    #savedFingerprint = null;
 
     constructor({ file = null } = {}) {
         this.#file = file;
@@ -72,6 +85,12 @@ export class GroupsStore {
 
     get persistent() {
         return this.#file !== null;
+    }
+
+    /** groups.json 是否与当前内存登记一致：保存成功或刚 load 后为 true，未落盘改动为 false。 */
+    get saved() {
+        if (this.#savedFingerprint === null) return false;
+        return this.#savedFingerprint === groupsFingerprint(this.list().map(group => group.toJSON()));
     }
 
     list() {
@@ -212,10 +231,12 @@ export class GroupsStore {
     async save() {
         if (this.#file === null) throw new Error('GROUP_NO_FILE');
         const payload = { version: VERSION, groups: this.list().map(group => group.toJSON()) };
+        const savedFingerprint = groupsFingerprint(payload.groups);
         const text = `${JSON.stringify(payload, null, 2)}\n`;
         const temporary = `${this.#file}.${process.pid}.tmp`;
         await writeFile(temporary, text, 'utf8');
         await rename(temporary, this.#file);
+        this.#savedFingerprint = savedFingerprint;
         return payload.groups.length;
     }
 
@@ -226,6 +247,8 @@ export class GroupsStore {
      */
     static async load(file, { legacyFile = null, migrationName = '迁移整体' } = {}) {
         const store = new GroupsStore({ file });
+        // 空仓库 / 刚读盘都不算“有未保存改动”；读到文件后按实际内容重算指纹。
+        store.#savedFingerprint = groupsFingerprint([]);
         let text = null;
         try {
             text = await readFile(file, 'utf8');
@@ -244,9 +267,17 @@ export class GroupsStore {
             for (const raw of value.groups) {
                 const item = plainRecord(raw, 'GROUP');
                 const registry = new SessionRegistry({ lead: item.lead, members: item.members }, { savedFromDisk: true });
-                const group = new Group({ id: item.id, name: item.name, registry, migrated: item.migrated === true });
+                const group = new Group({
+                    id: item.id,
+                    name: item.name,
+                    registry,
+                    migrated: item.migrated === true,
+                    previousLead: item.previousLead
+                });
                 store.#groups.set(group.id, group);
             }
+            // 读盘后内存与文件一致：saved=true；之后任何未落盘改动会让指纹不匹配。
+            store.#savedFingerprint = groupsFingerprint(store.list().map(group => group.toJSON()));
             // 旧版 groups.json 没有 migrated 字段：用旧 registry 的指纹认出迁移组，
             // 补上标记并落盘，避免它和新整体抢同一批 groupId=null 的历史工单。
             if (legacyFile !== null && !store.list().some(group => group.migrated)) {

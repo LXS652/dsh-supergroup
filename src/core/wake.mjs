@@ -10,6 +10,8 @@
  * - report 路径不 await，失败只记下来，绝不能让上报失败或变慢；
  * - notify 路径 await 一次有界 ack（默认 5 秒），超时只 abort 准入，不 steer；
  * - 每成员 60 秒 6 条，report 与 notify 共用同一个计数器。
+ * - 确定性失败（无 controller / 同步抛错 / Promise 拒绝）退还本次频控额度；
+ *   timeout 视为可能已排队（maybeQueued），不退还，计入当分钟额度。
  */
 import { createHash } from 'node:crypto';
 
@@ -17,6 +19,9 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
 const MAX_SUMMARY_CHARS = 200;
 const MAX_DETAIL_CHARS = 2000;
 const REPORT_DEDUPE_WINDOW_MS = 60_000;
+/** 已投递唤醒的去重表上限：只是防重入/近期重复，不需要无限记忆。 */
+const DEFAULT_SENT_LIMIT = 1000;
+const DEFAULT_SENT_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** 与上报路径相同的去控制字符处理，再折叠空白，避免换行/制表符破坏固定格式。 */
 export function cleanWakeSummary(value) {
@@ -47,22 +52,40 @@ export function buildNotifyText({ label, groupName, summary }) {
 
 /**
  * 每成员 60 秒滑动窗口。内存态，重启归零（设计 §4.3）。
- * reserve 返回 {ok, retryAfterMs, remaining}。
+ * reserve 返回 {ok, retryAfterMs, remaining}；成功时额外带 release()，
+ * 只移除本次预留的时间戳（不影响同一成员的其他记录），可重复调用但只生效一次。
  */
 function createLimiter({ perMinute = 6, windowMs = 60_000, now = () => Date.now() } = {}) {
     const hits = new Map();
+    let sequence = 0;
     return {
         reserve(sessionId) {
             const at = now();
-            const list = (hits.get(sessionId) ?? []).filter(timestamp => at - timestamp < windowMs);
+            const list = (hits.get(sessionId) ?? []).filter(entry => at - entry.at < windowMs);
             if (list.length >= perMinute) {
-                const retryAfterMs = Math.max(1, windowMs - (at - list[0]));
+                const retryAfterMs = Math.max(1, windowMs - (at - list[0].at));
                 hits.set(sessionId, list);
                 return { ok: false, retryAfterMs };
             }
-            list.push(at);
+            const id = ++sequence;
+            list.push({ at, id });
             hits.set(sessionId, list);
-            return { ok: true, remaining: perMinute - list.length };
+            let released = false;
+            return {
+                ok: true,
+                remaining: perMinute - list.length,
+                release() {
+                    if (released) return false;
+                    released = true;
+                    const current = hits.get(sessionId);
+                    if (current === undefined) return false;
+                    const next = current.filter(entry => entry.id !== id);
+                    if (next.length === current.length) return false;
+                    if (next.length === 0) hits.delete(sessionId);
+                    else hits.set(sessionId, next);
+                    return true;
+                }
+            };
         }
     };
 }
@@ -73,9 +96,14 @@ function groupPart(groupId) {
     return text.slice(0, 8) || 'unknown';
 }
 
-function notifyDedupeKey(caller, groupId, summary) {
+/**
+ * notify 去重键：按唤醒文本实际展示的摘要（clean + 200 码点截断）计算，
+ * 与 buildNotifyText 同源；前 200 码点相同、尾部不同视为同一通知。
+ */
+export function notifyDedupeKey(caller, groupId, summary) {
+    const presented = truncateWakeSummary(summary);
     return createHash('sha256')
-        .update(`${caller}\n${groupId}\n${summary}`, 'utf8')
+        .update(`${caller}\n${groupId}\n${presented}`, 'utf8')
         .digest('hex')
         .slice(0, 16);
 }
@@ -85,17 +113,23 @@ function notifyDedupeKey(caller, groupId, summary) {
  * @param {() => object | undefined | null} options.getController 每次唤醒时取 sessionController
  * @param {number} [options.maxErrors] 最多保留多少条唤醒错误
  * @param {(entry: object) => void | Promise<void>} [options.onFailure] 失败回调（写账本 / 内存 ring）
+ * @param {(entry: object) => void | Promise<void>} [options.onSuccess] 成功投递回调（写 wake-sent 账本）
  * @param {{perMinute?: number, windowMs?: number, now?: () => number}} [options.limit] 频控注入
  * @param {number} [options.timeoutMs] 单次 ack 看门狗，默认 5000
  * @param {{setTimeout: Function, clearTimeout: Function}} [options.timers] 测试注入
+ * @param {number} [options.sentLimit] 已投递去重表上限，默认 1000
+ * @param {number} [options.sentTtlMs] 已投递去重表 TTL，默认 24h
  */
 export function createWaker({
     getController,
     maxErrors = 20,
     onFailure = null,
+    onSuccess = null,
     limit = {},
     timeoutMs = 5_000,
-    timers = {}
+    timers = {},
+    sentLimit = DEFAULT_SENT_LIMIT,
+    sentTtlMs = DEFAULT_SENT_TTL_MS
 } = {}) {
     if (typeof getController !== 'function') throw new Error('WAKER_GET_CONTROLLER_REQUIRED');
     const clock = typeof limit.now === 'function' ? limit.now : () => Date.now();
@@ -106,9 +140,41 @@ export function createWaker({
     });
     const timerSet = typeof timers.setTimeout === 'function' ? timers.setTimeout : setTimeout;
     const timerClear = typeof timers.clearTimeout === 'function' ? timers.clearTimeout : clearTimeout;
-    const sent = new Set();
+    const sentCap = Number.isSafeInteger(sentLimit) && sentLimit > 0 ? sentLimit : DEFAULT_SENT_LIMIT;
+    const sentTtl = Number.isFinite(sentTtlMs) && sentTtlMs > 0 ? sentTtlMs : DEFAULT_SENT_TTL_MS;
+    // requestId -> 登记时间；Map 插入顺序即最近使用顺序，超上限淘汰最旧条目。
+    const sent = new Map();
     const notifySeen = new Map();
     const errors = [];
+
+    function sentActive(requestId) {
+        const at = sent.get(requestId);
+        if (at === undefined) return false;
+        if (clock() - at >= sentTtl) {
+            sent.delete(requestId);
+            return false;
+        }
+        return true;
+    }
+
+    function rememberSent(requestId) {
+        const at = clock();
+        // 刷新最近使用顺序：同一 id 重新登记时移到队尾。
+        sent.delete(requestId);
+        sent.set(requestId, at);
+        for (const [key, timestamp] of sent) {
+            if (at - timestamp >= sentTtl) sent.delete(key);
+        }
+        while (sent.size > sentCap) {
+            const oldest = sent.keys().next().value;
+            if (oldest === undefined) break;
+            sent.delete(oldest);
+        }
+    }
+
+    function forgetSent(requestId) {
+        sent.delete(requestId);
+    }
 
     function recordFailure(entry) {
         errors.push(entry);
@@ -120,6 +186,17 @@ export function createWaker({
             } catch {
                 // 失败回调本身不能把调用方拖下水。
             }
+        }
+    }
+
+    /** 成功回调与失败回调同口径：同步异常/异步拒绝都吞掉，不能影响投递主流程。 */
+    function recordSuccess(entry) {
+        if (typeof onSuccess !== 'function') return;
+        try {
+            const pending = onSuccess(entry);
+            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+        } catch {
+            // 成功回调自己出错不能把投递判成失败。
         }
     }
 
@@ -176,24 +253,40 @@ export function createWaker({
         };
     }
 
-    function promptOnce({ request, meta, shouldAwait }) {
+    function isThenable(value) {
+        return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function';
+    }
+
+    /**
+     * 投递一次。成功/失败回调都只触发一次；同步返回与异步 resolve 走同一套语义。
+     * @param {object} options
+     * @param {(entry: object) => void} [options.onDelivered] 成功投递后触发一次
+     * @param {() => void} [options.refund] 确定性失败时退还频控额度；timeout 不退还
+     */
+    function promptOnce({ request, meta, shouldAwait, onDelivered, refund }) {
         const controller = getController();
         if (!controller || typeof controller.prompt !== 'function') {
             const error = new Error('NO_SESSION_CONTROLLER');
             error.code = 'NO_SESSION_CONTROLLER';
+            if (typeof refund === 'function') refund();
             emitFailure(meta, error, 'failed');
             return { ok: false, error };
         }
         const abortController = new AbortController();
-        const race = timeoutRace(abortController);
         let pending;
         try {
             pending = controller.prompt(request, abortController.signal);
         } catch (error) {
-            race.clear();
+            if (typeof refund === 'function') refund();
             emitFailure(meta, error, 'failed');
             return { ok: false, error };
         }
+        // 同步返回：已经投递成功，无需定时器；此时也保证只回调一次。
+        if (!isThenable(pending)) {
+            if (typeof onDelivered === 'function') onDelivered();
+            return { ok: true, sync: true, promise: Promise.resolve(pending) };
+        }
+        const race = timeoutRace(abortController);
         const settled = Promise.resolve(pending);
         const guarded = Promise.race([settled, race.promise]).then(
             value => {
@@ -205,11 +298,23 @@ export function createWaker({
                 throw error;
             }
         );
-        if (!shouldAwait) {
-            guarded.catch(error => emitFailure(meta, error, error && error.code === 'WAKE_TIMEOUT' ? 'timeout' : 'failed'));
-            return { ok: true };
-        }
-        return { ok: true, promise: guarded };
+        // 只挂一次处理器：成功/失败各只触发一次。timeout（maybeQueued）不退还额度。
+        const handled = guarded.then(
+            value => {
+                if (typeof onDelivered === 'function') onDelivered();
+                return value;
+            },
+            error => {
+                const outcome = error && error.code === 'WAKE_TIMEOUT' ? 'timeout' : 'failed';
+                if (outcome === 'failed' && typeof refund === 'function') refund();
+                emitFailure(meta, error, outcome);
+                throw error;
+            }
+        );
+        // report 路径不 await；挂一个空 catch 防止异步失败变成 unhandledRejection。
+        handled.catch(() => {});
+        void shouldAwait;
+        return { ok: true, sync: false, promise: handled };
     }
 
     /**
@@ -226,7 +331,7 @@ export function createWaker({
         if (typeof payload.status !== 'string' || payload.status.length === 0) return { status: 'error' };
 
         const wakeRequestId = `ms-wake-${payload.taskRequestId}-${payload.status}`;
-        if (sent.has(wakeRequestId)) return { status: 'duplicate', requestId: wakeRequestId };
+        if (sentActive(wakeRequestId)) return { status: 'duplicate', requestId: wakeRequestId };
 
         const reservation = limiter.reserve(reporterSessionId);
         if (!reservation.ok) {
@@ -248,13 +353,22 @@ export function createWaker({
         }
 
         // 先登记再投递：同步重入（同一事件被两处监听）也不能重复 prompt。
-        sent.add(wakeRequestId);
+        rememberSent(wakeRequestId);
         const text = buildWakeText({
             label: payload.label,
             taskRequestId: payload.taskRequestId,
             state: payload.state,
             summary: payload.summary
         });
+        const successEntry = {
+            groupId: typeof payload.groupId === 'string' ? payload.groupId : null,
+            taskRequestId: payload.taskRequestId,
+            requestId: wakeRequestId,
+            memberSessionId: reporterSessionId,
+            kind: 'report',
+            outcome: 'sent',
+            summary: truncateWakeSummary(payload.summary)
+        };
         const request = {
             sessionId: leadSessionId,
             requestId: wakeRequestId,
@@ -266,12 +380,18 @@ export function createWaker({
         const result = promptOnce({
             request,
             shouldAwait: false,
+            onDelivered: () => recordSuccess(successEntry),
+            // 确定性失败退还额度并允许同一单稍后重试；timeout 保留登记（可能已排队）。
+            refund: () => {
+                reservation.release();
+                forgetSent(wakeRequestId);
+            },
             meta: {
                 groupId: payload.groupId,
                 taskRequestId: payload.taskRequestId,
                 requestId: wakeRequestId,
                 memberSessionId: reporterSessionId,
-                summary: payload.summary
+                summary: successEntry.summary
             }
         });
         if (!result.ok) return { status: 'error', requestId: wakeRequestId, wakeCode: result.error.code || 'WAKE_FAILED' };
@@ -304,6 +424,7 @@ export function createWaker({
             return { status: 'skipped-no-lead', wakeCode: 'WAKE_NO_LEAD', requestId };
         }
 
+        // 去重键按实际展示的截断摘要计算（buildNotifyText 同样只看前 200 码点）。
         const dedupeKey = notifyDedupeKey(reporterSessionId, groupId, summary);
         const now = clock();
         const seen = notifySeen.get(dedupeKey);
@@ -338,9 +459,22 @@ export function createWaker({
             // 同上：0.3 只有 'queue' | 'steer'，这里必须排队而不是打断。
             mode: 'queue'
         };
+        const successEntry = {
+            groupId: typeof groupId === 'string' ? groupId : null,
+            taskRequestId: null,
+            requestId,
+            memberSessionId: reporterSessionId,
+            kind: 'notify',
+            outcome: 'sent',
+            summary,
+            detail
+        };
         const result = promptOnce({
             request,
             shouldAwait: true,
+            onDelivered: () => recordSuccess(successEntry),
+            // 确定性失败退还额度；timeout 不退还（可能已排队，按设计计入当分钟额度）。
+            refund: () => reservation.release(),
             meta: { ...baseMeta, requestId }
         });
         if (!result.ok) {
@@ -348,7 +482,8 @@ export function createWaker({
         }
         // 投递真正开始后才占住去重窗口；被限流/无 controller 的调用不占用，
         // 避免一次临时故障把同一摘要在 60 秒内永久判成 duplicate。
-        notifySeen.set(dedupeKey, { at: now, requestId });
+        const seenEntry = { at: now, requestId };
+        notifySeen.set(dedupeKey, seenEntry);
         for (const [key, value] of notifySeen) {
             if (now - value.at >= REPORT_DEDUPE_WINDOW_MS) notifySeen.delete(key);
         }
@@ -357,7 +492,8 @@ export function createWaker({
             return { status: 'sent', requestId, dedupeKey };
         } catch (error) {
             const info = failureOf(error);
-            emitFailure({ ...baseMeta, requestId }, error, info.code === 'WAKE_TIMEOUT' ? 'timeout' : 'failed');
+            // 确定性失败不占去重窗口，允许用同一摘要重试；timeout 可能已排队，保留去重。
+            if (info.code !== 'WAKE_TIMEOUT' && notifySeen.get(dedupeKey) === seenEntry) notifySeen.delete(dedupeKey);
             return { status: 'error', requestId, dedupeKey, wakeCode: info.code };
         }
     }
@@ -367,6 +503,10 @@ export function createWaker({
         wakeNotify,
         errors() {
             return errors.slice();
+        },
+        /** 只读调试钩子：当前已投递去重表里的条目数（用于确认有界）。 */
+        sentCount() {
+            return sent.size;
         }
     };
 }

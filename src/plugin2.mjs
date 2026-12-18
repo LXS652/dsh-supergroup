@@ -31,7 +31,7 @@ import { GroupsStore } from './core/groups.mjs';
 import { TaskLedger } from './core/ledger.mjs';
 import { DeliveryChannel, ResultTracker } from './core/delivery.mjs';
 import { checkToolAllowed, policiesFor } from './core/roles.mjs';
-import { runCommand } from './core/commands.mjs';
+import { parseCommand, runCommand } from './core/commands.mjs';
 import { cleanWakeSummary, createWaker, truncateWakeSummary } from './core/wake.mjs';
 
 export const name = 'dsh-supergroup';
@@ -246,6 +246,52 @@ function parseJson(raw, hint) {
     return payload;
 }
 
+/** 当前主会话判定（dispatch 等跨会话通道只认当前 lead；无主恢复走 canManageGroup）。 */
+export function isGroupLead(group, caller) {
+    return group !== null && group !== undefined
+        && typeof caller === 'string' && caller.length > 0
+        && group.registry.isLead(caller);
+}
+
+/**
+ * 查询会话是否存在：优先宿主 sessionQuery 语义读服务（DSH 0.3 的 listSessions()）。
+ * - 'exists'：listSessions 里有这个会话（live 或 persisted 都算）；
+ * - 'missing'：服务可用且列表里没有它；
+ * - 'unknown'：服务缺失、调用失败或返回形状不可识别 —— 旧宿主/测试 mock 允许继续，不阻断管理动作。
+ * 只读，不修改任何会话状态。
+ */
+export async function sessionExists(ctx, sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return 'missing';
+    let query;
+    try {
+        query = ctx && typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined;
+    } catch {
+        query = undefined;
+    }
+    if ((query === undefined || query === null) && ctx && ctx.sessionQuery !== undefined) {
+        query = ctx.sessionQuery;
+    }
+    if (!query || typeof query.listSessions !== 'function') return 'unknown';
+    let records;
+    try {
+        records = await query.listSessions();
+    } catch {
+        return 'unknown';
+    }
+    const list = Array.isArray(records)
+        ? records
+        : (records && Array.isArray(records.sessions) ? records.sessions : null);
+    if (list === null) return 'unknown';
+    const found = list.some((record) => {
+        if (record === null || typeof record !== 'object') return false;
+        const id = record.header && typeof record.header.id === 'string'
+            ? record.header.id
+            : (typeof record.id === 'string' ? record.id : null);
+        return id === sessionId;
+    });
+    return found ? 'exists' : 'missing';
+}
+
 export function apply(ctx, config) {
     let paths;
     try {
@@ -261,14 +307,46 @@ export function apply(ctx, config) {
         console.error(`dsh-supergroup: plugin.log 写入失败：${error instanceof Error ? error.message : String(error)}`);
     });
     // 单实例锁必须在 apply 最开头、ready 启动之前同步拿到；抢不到就不注册工具。
+    // 锁忙时仍注册一条最小 /ms2 命令：面板能读到 lock 字段并解释“本窗口未启用”，
+    // 而不是一片空白；也不碰别人的 .instance.lock。
     const lock = acquireInstanceLock(paths.lockFile);
     if (!lock.acquired) {
+        let lockInfo;
         if (lock.pid !== undefined && lock.pid !== null) {
             log({ event: 'lock-busy', pid: lock.pid });
             console.warn(`dsh-supergroup: lock busy pid=${lock.pid}`);
+            lockInfo = {
+                busy: true,
+                pid: lock.pid,
+                message: '另一个 DSH 宿主正在使用同一份 supergroup 数据；本窗口未启用工具与事件归集'
+            };
         } else {
             log({ event: 'lock-error', error: lock.error instanceof Error ? lock.error.message : String(lock.error) });
             console.error(`dsh-supergroup: 单实例锁创建失败：${lock.error instanceof Error ? lock.error.message : String(lock.error)}`);
+            lockInfo = {
+                busy: true,
+                pid: null,
+                message: '单实例锁创建失败；本窗口未启用工具与事件归集'
+            };
+        }
+        const lockCommands = typeof ctx.get === 'function' ? ctx.get('commands') : undefined;
+        if (lockCommands && typeof lockCommands.register === 'function') {
+            try {
+                lockCommands.register({
+                    name: 'ms2',
+                    description: '超级代理部署（本窗口未启用）：panel 只返回锁忙提示',
+                    input: { hint: 'panel' },
+                    async handler(invocation) {
+                        const text = invocation && typeof invocation.rawInput === 'string' ? invocation.rawInput.trim() : '';
+                        if (text === '' || text === 'panel') {
+                            return { kind: 'success', text: JSON.stringify({ groups: [], wakeEvents: [], lock: lockInfo }) };
+                        }
+                        return { kind: 'error', text: `LOCK_BUSY: ${lockInfo.message}` };
+                    }
+                });
+            } catch (error) {
+                log({ event: 'lock-command-error', error: error instanceof Error ? error.message : String(error) });
+            }
         }
         return;
     }
@@ -299,6 +377,8 @@ export function apply(ctx, config) {
         : 200;
     // 成员可用的 ms2_* 工具；必须精确匹配，防止 ms2_report_v2 这类前缀绕过。
     const MEMBER_WAKE_TOOLS = new Set(['ms2_report', 'ms2_notify']);
+    // 热卸载后置 true：所有事件归集/日志写入都先看它，避免卸载后把被删的数据目录重建出来。
+    let disposed = false;
     const eventLog = {
         file: eventLogFile,
         bytes: 0,
@@ -311,6 +391,7 @@ export function apply(ctx, config) {
      * 轮转失败只把 eventLog 标成 truncated 并留错误，绝不让日志拖垮归集。
      */
     function rotateEventLog() {
+        if (disposed) return false;
         const rotated = `${eventLog.file}.1`;
         try {
             mkdirSync(dirname(eventLog.file), { recursive: true });
@@ -337,7 +418,7 @@ export function apply(ctx, config) {
 
     /** 只追加紧凑的观测字段，永远不写消息正文；到上限轮转一代，不删旧行。 */
     function appendEventLog(entry) {
-        if (eventLog.truncated) return;
+        if (disposed || eventLog.truncated) return;
         const line = `${JSON.stringify(entry)}\n`;
         try {
             mkdirSync(dirname(eventLog.file), { recursive: true });
@@ -390,6 +471,8 @@ export function apply(ctx, config) {
             return controller && typeof controller.prompt === 'function' ? controller : null;
         },
         onFailure(entry) {
+            // 已热卸载：在途唤醒的失败不再落账本（否则会重建被删掉的数据目录）。
+            if (disposed) return;
             // 内存 ring 兜底：账本写失败或还没 ready 时，面板仍能看见。
             state.wakeErrors.push(entry);
             if (state.wakeErrors.length > 20) state.wakeErrors.splice(0, state.wakeErrors.length - 20);
@@ -400,6 +483,33 @@ export function apply(ctx, config) {
                     at: new Date().toISOString(),
                     message: error instanceof Error ? error.message : String(error),
                     requestId: entry.requestId
+                });
+                if (state.wakeWriteErrors.length > 20) state.wakeWriteErrors.splice(0, state.wakeWriteErrors.length - 20);
+            });
+        },
+        onSuccess(entry) {
+            // 已热卸载：在途唤醒即使成功也不再写 wake-sent，不能把数据目录重建出来。
+            if (disposed) return;
+            // 成功唤醒落账（wake-sent）：只记结构化字段，不写整段唤醒文本。
+            // append 失败只留 writeErrors，不能反过来影响投递；面板的唤醒失败列表只看 wake-failed。
+            const ledger = state.ledger;
+            if (ledger === null) return;
+            const record = {
+                kind: 'wake-sent',
+                wakeKind: entry.kind === 'notify' ? 'notify' : 'report',
+                groupId: typeof entry.groupId === 'string' ? entry.groupId : null,
+                requestId: typeof entry.requestId === 'string' ? entry.requestId : null,
+                taskRequestId: typeof entry.taskRequestId === 'string' ? entry.taskRequestId : null,
+                memberSessionId: typeof entry.memberSessionId === 'string' ? entry.memberSessionId : null,
+                outcome: 'sent'
+            };
+            if (typeof entry.summary === 'string') record.summary = entry.summary;
+            if (typeof entry.detail === 'string') record.detail = entry.detail;
+            ledger.append(record).catch(error => {
+                state.wakeWriteErrors.push({
+                    at: new Date().toISOString(),
+                    message: error instanceof Error ? error.message : String(error),
+                    requestId: entry.requestId === undefined ? null : entry.requestId
                 });
                 if (state.wakeWriteErrors.length > 20) state.wakeWriteErrors.splice(0, state.wakeWriteErrors.length - 20);
             });
@@ -476,6 +586,7 @@ export function apply(ctx, config) {
 
     /** 面板/工具共用的整体快照：带上成员可读的标签与任务计数。 */
     function groupsSnapshot(groups = state.groups === null ? [] : state.groups.list()) {
+        const storeSaved = state.groups === null ? false : state.groups.saved;
         return groups.map(group => {
             const snapshot = group.registry.snapshot();
             const coordinator = state.coordinators.get(group.id);
@@ -484,12 +595,35 @@ export function apply(ctx, config) {
                 id: group.id,
                 name: group.name,
                 lead: snapshot.lead,
+                previousLead: group.previousLead ?? null,
                 members: snapshot.members.map(member => ({ sessionId: member.sessionId, label: member.label, roleClass: member.roleClass })),
                 tasks: tasks.length,
                 inFlight: tasks.filter(task => task.state === 'delivered' || task.state === 'uncertain').length,
-                provisional: tasks.filter(task => task.state === 'completed' && task.provisional === true).length
+                provisional: tasks.filter(task => task.state === 'completed' && task.provisional === true).length,
+                // saved 反映 groups.json 的真实持久化状态（不是组注册表自己的 snapshot.saved）。
+                saved: storeSaved,
+                fingerprint: snapshot.fingerprint,
+                registrySaved: snapshot.saved
             };
         });
+    }
+
+    /**
+     * 面板/状态用：在 groupsSnapshot 基础上补 leadStatus（exists/missing/unknown）与 leadMissing。
+     * 只读、尽力而为：sessionQuery 不可用时状态是 'unknown'，不当作缺失，也不影响原有字段。
+     */
+    async function groupsSnapshotWithLead(groups = state.groups === null ? [] : state.groups.list()) {
+        const snapshot = groupsSnapshot(groups);
+        const statuses = await Promise.all(snapshot.map(async group => {
+            const lead = typeof group.lead === 'string' ? group.lead : '';
+            if (lead === '') return 'missing';
+            return sessionExists(ctx, lead);
+        }));
+        return snapshot.map((group, index) => ({
+            ...group,
+            leadStatus: statuses[index],
+            leadMissing: statuses[index] === 'missing'
+        }));
     }
 
     /**
@@ -541,10 +675,172 @@ export function apply(ctx, config) {
             });
     }
 
+    /**
+     * 成功唤醒回执（wake-sent）：只读，按可见整体过滤后取最近 20 条。
+     * 与 wakeEventsFor 分开：「通知与唤醒失败」只展示失败，成功记录进 ms2_status.wakeSent。
+     */
+    async function wakeSentFor(visibleIds) {
+        if (state.ledger === null) return [];
+        try {
+            const rows = await state.ledger.recentKind('wake-sent', 200);
+            return rows
+                .filter(item => item && typeof item === 'object' && (typeof item.groupId !== 'string' || visibleIds.has(item.groupId)))
+                .slice(-20)
+                .map(item => {
+                    const group = state.groups !== null && typeof item.groupId === 'string' ? state.groups.get(item.groupId) : undefined;
+                    return {
+                        at: item.at === undefined ? null : item.at,
+                        groupId: item.groupId === undefined ? null : item.groupId,
+                        groupName: group === undefined ? null : group.name,
+                        wakeKind: item.wakeKind === undefined ? null : item.wakeKind,
+                        outcome: item.outcome === undefined ? null : item.outcome,
+                        requestId: item.requestId === undefined ? null : item.requestId,
+                        taskRequestId: item.taskRequestId === undefined ? null : item.taskRequestId,
+                        memberSessionId: item.memberSessionId === undefined ? null : item.memberSessionId,
+                        summary: item.summary === undefined ? null : item.summary
+                    };
+                });
+        } catch (error) {
+            state.wakeWriteErrors.push({
+                at: new Date().toISOString(),
+                message: error instanceof Error ? error.message : String(error),
+                requestId: null
+            });
+            if (state.wakeWriteErrors.length > 20) state.wakeWriteErrors.splice(0, state.wakeWriteErrors.length - 20);
+            return [];
+        }
+    }
+
     /** 调用者能看到的整体：自己当主会话的，或自己当成员的。 */
     function groupsFor(caller) {
         if (state.groups === null || typeof caller !== 'string') return [];
         return state.groups.list().filter(group => group.registry.isLead(caller) || group.registry.get(caller) !== undefined);
+    }
+
+    /**
+     * 管理权限（rename / members / dissolve / lead / claim 的前置校验）：
+     * - 当前主会话总是可以；
+     * - 当前主会话为空，或被 sessionQuery 明确确认不存在时，上一任主会话可恢复管理；
+     * - 其余会话一律拒绝，避免成员或路人接管仍有主的整体。
+     * dispatch 等跨会话通道不走这里，只认当前主会话（resolveGroup）。
+     */
+    async function canManageGroup(group, caller) {
+        if (group === null || group === undefined) return false;
+        if (typeof caller !== 'string' || caller.length === 0) return false;
+        if (isGroupLead(group, caller)) return true;
+        if (typeof group.previousLead !== 'string' || group.previousLead !== caller) return false;
+        const lead = group.registry.lead();
+        if (typeof lead !== 'string' || lead.length === 0) return true;
+        return (await sessionExists(ctx, lead)) === 'missing';
+    }
+
+    /** ms2_members 找整体：当前主会话，或当前主会话缺失时的上一任主会话（恢复通道）。 */
+    async function resolveManagedGroup(caller, hint) {
+        if (typeof caller !== 'string' || caller.length === 0) throw new Error('仅主会话可执行该操作');
+        if (typeof hint === 'string' && hint.length > 0) {
+            const found = state.groups.get(hint) ?? state.groups.findByName(hint);
+            if (found === undefined) throw new Error('找不到这个整体');
+            if (!(await canManageGroup(found, caller))) throw new Error('仅主会话可执行该操作');
+            return found;
+        }
+        const managed = [];
+        for (const group of state.groups.list()) {
+            if (await canManageGroup(group, caller)) managed.push(group);
+        }
+        if (managed.length === 1) return managed[0];
+        if (managed.length === 0) throw new Error('仅主会话可执行该操作');
+        throw new Error('你管理多个整体，请用 group 指定');
+    }
+
+    /**
+     * 换主时更新 previousLead：
+     * - 正常换主：旧主进入 previousLead；
+     * - 旧主已确认缺失、由上一任主会话主导恢复：把恢复者记入 previousLead，便于再次无主时恢复；
+     * - 自己认领 / 自己复位：旧主进入 previousLead（认领后 previousLead 合理更新）。
+     */
+    function assignPreviousLead(group, { oldLead, newLead, caller, oldStatus }) {
+        if (typeof oldLead !== 'string' || oldLead.length === 0 || oldLead === newLead) return;
+        if (oldStatus === 'missing' && typeof caller === 'string' && caller.length > 0 && caller !== newLead) {
+            group.previousLead = caller;
+            return;
+        }
+        group.previousLead = oldLead;
+    }
+
+    /**
+     * 把整体主会话换成 targetLead（调用前已校验存在性与管理权限）。
+     * 旧主记入 previousLead 并落盘；写盘失败时尽量回滚内存名单，避免界面与磁盘各说各话。
+     */
+    async function changeGroupLead(group, targetLead, caller) {
+        const oldLead = group.registry.lead();
+        const oldStatus = typeof oldLead === 'string' && oldLead.length > 0 ? await sessionExists(ctx, oldLead) : 'missing';
+        const previousLead = group.previousLead;
+        const previousMembers = group.registry.list().map(member => ({
+            sessionId: member.sessionId,
+            label: member.label,
+            roleClass: member.roleClass,
+            tools: [...member.tools]
+        }));
+        const audit = await runCommand(group.registry, `lead ${targetLead}`);
+        if (!audit.ok) throw new Error(String(audit.reason));
+        assignPreviousLead(group, { oldLead, newLead: targetLead, caller, oldStatus });
+        try {
+            await state.groups.save();
+        } catch (error) {
+            try {
+                group.registry.setLead(oldLead);
+                group.registry.replaceMembers(previousMembers);
+            } catch {
+                // 回滚失败不掩盖原始写盘错误。
+            }
+            group.previousLead = previousLead;
+            throw error;
+        }
+        return group;
+    }
+
+    /**
+     * 面板/命令层换主会话：当前主会话或（当前主会话缺失时的）上一任主会话可发起；
+     * 目标会话必须存在（sessionQuery 可用时；状态未知则允许，保持旧宿主兼容）。
+     */
+    async function changeLeadByCommand(caller, groupId, targetLead) {
+        if (state.groups === null) throw new Error('整体尚未加载');
+        if (typeof caller !== 'string' || caller.length === 0) throw new Error('无法识别调用会话，不能换主会话');
+        if (typeof groupId !== 'string' || groupId.length === 0) throw new Error('缺少 group');
+        const group = state.groups.get(groupId) ?? state.groups.findByName(groupId);
+        if (group === undefined) throw new Error('GROUP_NOT_FOUND: 找不到这个整体');
+        if (!(await canManageGroup(group, caller))) {
+            throw new Error('只有该整体主会话（或主会话缺失时的上一任主会话）能换主会话');
+        }
+        if (typeof targetLead !== 'string' || targetLead.trim().length === 0) {
+            throw new Error('LEAD_SESSION_NOT_FOUND: 缺少目标主会话 sessionId');
+        }
+        const lead = targetLead.trim();
+        if (lead === group.registry.lead()) return group;
+        if ((await sessionExists(ctx, lead)) === 'missing') {
+            throw new Error(`LEAD_SESSION_NOT_FOUND: 目标会话不存在，不能把主会话换成它：${lead}`);
+        }
+        return changeGroupLead(group, lead, caller);
+    }
+
+    /**
+     * 认领无主整体：只有当前主会话为空，或 sessionQuery 明确报告当前主会话不存在时才允许。
+     * 主会话仍存在或状态未知（无法证明无主）时拒绝，避免普通会话抢走仍有主的整体。
+     */
+    async function claimGroup(caller, groupId) {
+        if (state.groups === null) throw new Error('整体尚未加载');
+        if (typeof caller !== 'string' || caller.length === 0) throw new Error('无法识别调用会话，不能认领整体');
+        if (typeof groupId !== 'string' || groupId.length === 0) throw new Error('缺少 group');
+        const group = state.groups.get(groupId) ?? state.groups.findByName(groupId);
+        if (group === undefined) throw new Error('GROUP_NOT_FOUND: 找不到这个整体');
+        const currentLead = group.registry.lead();
+        if (typeof currentLead === 'string' && currentLead.length > 0) {
+            const status = await sessionExists(ctx, currentLead);
+            if (status === 'exists') throw new Error(`GROUP_HAS_LEAD: 整体仍有主会话（${currentLead}），不能认领`);
+            if (status === 'unknown') throw new Error(`GROUP_LEAD_STATUS_UNKNOWN: 无法确认主会话（${currentLead}）是否还存在，暂不能认领`);
+        }
+        if (currentLead === caller) return group;
+        return changeGroupLead(group, caller, caller);
     }
 
     /**
@@ -557,7 +853,9 @@ export function apply(ctx, config) {
         if (typeof groupId !== 'string' || groupId === '') throw new Error('用法：/ms2 dissolve <groupId>');
         const group = state.groups.get(groupId);
         if (group === undefined) throw new Error('GROUP_NOT_FOUND: 找不到这个整体');
-        if (!group.registry.isLead(caller)) throw new Error('只有该整体主会话能解散自己的整体');
+        if (!(await canManageGroup(group, caller))) {
+            throw new Error('只有该整体主会话（或主会话缺失时的上一任主会话）能解散自己的整体');
+        }
         const coordinator = state.coordinators.get(group.id);
         const pending = coordinator === undefined
             ? []
@@ -584,7 +882,9 @@ export function apply(ctx, config) {
         if (typeof groupId !== 'string' || groupId === '') throw new Error('缺少 group');
         const group = state.groups.get(groupId);
         if (group === undefined) throw new Error('GROUP_NOT_FOUND: 找不到这个整体');
-        if (!group.registry.isLead(caller)) throw new Error('只有该整体主会话能改名');
+        if (!(await canManageGroup(group, caller))) {
+            throw new Error('只有该整体主会话（或主会话缺失时的上一任主会话）能改名');
+        }
         return state.groups.rename(group.id, name);
     }
 
@@ -598,7 +898,9 @@ export function apply(ctx, config) {
         if (typeof groupId !== 'string' || groupId === '') throw new Error('缺少 group');
         const group = state.groups.get(groupId);
         if (group === undefined) throw new Error('GROUP_NOT_FOUND: 找不到这个整体');
-        if (!group.registry.isLead(caller)) throw new Error('只有该整体主会话能改成员');
+        if (!(await canManageGroup(group, caller))) {
+            throw new Error('只有该整体主会话（或主会话缺失时的上一任主会话）能改成员');
+        }
         if (!Array.isArray(members) || members.length === 0) throw new Error('GROUP_MISSING_MEMBERS: members 不能为空');
         if (members.length > 8) throw new Error('GROUP_TOO_MANY_MEMBERS: 一个整体最多 8 个执行会话');
         const nextIds = new Set(members.map((item) => (typeof item === 'string' ? item : item && item.sessionId)));
@@ -851,22 +1153,37 @@ export function apply(ctx, config) {
         return state.error === null ? null : reply('error', `协调体不可用：${state.error}`, null);
     }
 
-    /** 只读检查：调用者至少属于一个整体，才能看状态。 */
+    /**
+     * 读视角可见的整体：当前主会话、当前成员，以及「当前主会话缺失」时作为上一任主会话
+     * 可恢复管理的整体（与 ms2_members 的权限口径一致）。
+     */
+    async function visibleGroupsFor(caller) {
+        if (state.groups === null || typeof caller !== 'string' || caller.length === 0) return [];
+        const visible = [];
+        for (const group of state.groups.list()) {
+            if (group.registry.isLead(caller) || group.registry.get(caller) !== undefined || await canManageGroup(group, caller)) {
+                visible.push(group);
+            }
+        }
+        return visible;
+    }
+
+    /** 只读检查：调用者至少属于一个整体（或可恢复管理一个无主整体），才能看状态。 */
     async function readable(exec) {
         const failed = await readyError();
         if (failed !== null) return { failed };
         const caller = exec && exec.agent && exec.agent.id;
-        if (groupsFor(caller).length === 0) return { failed: reply('denied', '不在任何整体内', null) };
+        if ((await visibleGroupsFor(caller)).length === 0) return { failed: reply('denied', '不在任何整体内', null) };
         return { caller };
     }
 
     const tools = [
         {
-            definition: toolDefinition('ms2_status', '查看所有整体：主会话、成员、在途工单与重启恢复项。', '留空或填 list 即可'),
+            definition: toolDefinition('ms2_status', '查看所有整体：主会话、成员、在途工单与重启恢复项。仅主会话可用；成员请用 ms2_report 上报结果或 ms2_notify 通知主会话。', '留空或填 list 即可'),
             async execute(_args, exec) {
                 const gate = await readable(exec);
                 if (gate.failed !== undefined) return gate.failed;
-                const visible = groupsFor(gate.caller);
+                const visible = await visibleGroupsFor(gate.caller);
                 const visibleIds = new Set(visible.map(group => group.id));
                 // 事件快路径收不到别的会话时，这里用历史窗口把 delivered/uncertain 工单捞回来。
                 await reconcileTasks(visible);
@@ -878,10 +1195,17 @@ export function apply(ctx, config) {
                 });
                 // 兼容旧形状：data 顶层仍给出“第一个可见整体”的 lead/members/policies，
                 // 面板与工具复用同一份数据，老调用方不用改。
+                const visibleLeadStatuses = await Promise.all(visible.map(async group => {
+                    const lead = group.registry.lead();
+                    if (typeof lead !== 'string' || lead.length === 0) return 'missing';
+                    return sessionExists(ctx, lead);
+                }));
                 const primary = visible.length > 0 ? visible[0] : null;
                 const primarySnapshot = primary === null ? { lead: null, members: [] } : primary.registry.snapshot();
                 const primaryCoordinator = primary === null ? undefined : state.coordinators.get(primary.id);
                 return reply('ok', lines.length === 0 ? '还没有整体' : lines.join('；'), {
+                    // 调用会话身份显式回传，模型与面板不用再从上下文猜“我是谁”。
+                    caller: gate.caller,
                     // 兼容旧形状：顶层仍给出“第一个可见整体”的名单与工单。
                     lead: primarySnapshot.lead,
                     members: primarySnapshot.members,
@@ -893,9 +1217,21 @@ export function apply(ctx, config) {
                         allow: policy.allow,
                         denyCount: policy.deny.length
                     })),
-                    groups: visible.map(group => {
+                    groups: visible.map((group, index) => {
                         const coordinator = state.coordinators.get(group.id);
-                        return { ...group.registry.snapshot(), id: group.id, name: group.name, tasks: coordinator === undefined ? [] : coordinator.tasks() };
+                        const registrySnapshot = group.registry.snapshot();
+                        return {
+                            ...registrySnapshot,
+                            id: group.id,
+                            name: group.name,
+                            previousLead: group.previousLead ?? null,
+                            leadStatus: visibleLeadStatuses[index],
+                            leadMissing: visibleLeadStatuses[index] === 'missing',
+                            // saved 是 groups.json 的真实持久化状态；注册表自身没有文件，另给 registrySaved 供排查。
+                            saved: state.groups.saved,
+                            registrySaved: registrySnapshot.saved,
+                            tasks: coordinator === undefined ? [] : coordinator.tasks()
+                        };
                     }),
                     startupRecovery: state.recovery.filter(item => item.groupId === undefined || visibleIds.has(item.groupId)),
                     observeStats: {
@@ -924,6 +1260,7 @@ export function apply(ctx, config) {
                         .filter(item => item.groupId === null || visibleIds.has(item.groupId))
                         .slice(-20),
                     wakeEvents: await wakeEventsFor(visibleIds),
+                    wakeSent: await wakeSentFor(visibleIds),
                     wakeWriteErrors: state.wakeWriteErrors.slice(-20)
                 });
             }
@@ -1115,27 +1452,28 @@ export function apply(ctx, config) {
             }
         },
         {
-            definition: toolDefinition('ms2_group', '创建或列出整体。创建参数：{"action":"create","name":"团队 A","lead":"session-...","members":["session-..."]}。', '{"action":"create","name":"...","lead":"session-...","members":["session-..."]}'),
+            definition: toolDefinition('ms2_group', '仅主会话可用：创建或列出整体；成员请用 ms2_report / ms2_notify。创建参数：{"action":"create","name":"团队 A","members":["session-..."]}；lead 可省略，默认就是调用者本人（工具通道只能以自己为主会话创建）。', '{"action":"create","name":"...","members":["session-..."]}'),
             async execute(args, exec) {
                 const failed = await readyError();
                 if (failed !== null) return failed;
                 const payload = parseJson(args && args.request, '{"action":"create","name":"...","lead":"session-...","members":["session-..."]}');
                 const caller = exec && exec.agent && exec.agent.id;
                 if (payload.action === 'list' || payload.action === undefined) {
-                    const visible = groupsFor(caller);
+                    const visible = await visibleGroupsFor(caller);
                     return reply('ok', `${visible.length} 个整体`, groupsSnapshot(visible));
                 }
                 if (payload.action !== 'create') return reply('error', 'action 只能是 create 或 list', null);
-                // 工具通道只允许“以自己为主会话”创建：否则任何会话都能把自己塞进别人领导的整体。
+                // 工具通道只允许“以自己为主会话”创建：lead 省略时默认就是调用者；
+                // 显式传了别的会话则拒绝，否则任何会话都能把自己塞进别人领导的整体。
                 // 面板是人工操作，走命令通道，不受这条限制。
-                if (typeof caller !== 'string') {
+                if (typeof caller !== 'string' || caller.length === 0) {
                     return reply('error', '无法识别调用会话，不能在工具通道创建整体', null);
                 }
-                if (payload.lead !== caller) {
+                if (payload.lead !== undefined && payload.lead !== null && payload.lead !== caller) {
                     return reply('error', '工具通道只能以自己为主会话创建整体；要指定别的主会话请用面板', null);
                 }
                 try {
-                    const group = state.groups.create({ name: payload.name, lead: payload.lead, members: payload.members });
+                    const group = state.groups.create({ name: payload.name, lead: caller, members: payload.members });
                     const coordinator = new Coordinator({
                         registry: group.registry,
                         channel: state.channel,
@@ -1146,14 +1484,14 @@ export function apply(ctx, config) {
                     });
                     state.coordinators.set(group.id, coordinator);
                     await state.groups.save();
-                    return reply('ok', `已创建整体「${group.name}」（主会话 ${group.registry.lead()}）`, group.toJSON());
+                    return reply('ok', `已创建整体「${group.name}」（主会话 ${group.registry.lead()}）`, { ...group.toJSON(), caller, lead: group.registry.lead() });
                 } catch (error) {
                     return reply('error', error instanceof Error ? error.message : String(error), null);
                 }
             }
         },
         {
-            definition: toolDefinition('ms2_members', '查看/增删某个整体的成员：{"group":"整体名","request":"list|add <id>|remove <id>|lead <id>"}。', '{"group":"迁移整体","request":"list"}'),
+            definition: toolDefinition('ms2_members', '仅主会话可用：查看/增删某个整体的成员、换主会话；成员请用 ms2_report / ms2_notify。参数：{"group":"整体名","request":"list|add <id> [role] [label]|remove <id>|lead <id>"}。lead <id> 为换主：目标须存在（宿主支持会话查询时）；旧主记入 previousLead；当前主会话缺失时上一任主会话可管理（或用 /ms2 group claim 认领）。', '{"group":"迁移整体","request":"list"}'),
             async execute(args, exec) {
                 const failed = await readyError();
                 if (failed !== null) return failed;
@@ -1163,15 +1501,44 @@ export function apply(ctx, config) {
                 const caller = exec && exec.agent && exec.agent.id;
                 let group;
                 try {
-                    group = resolveGroup(caller, payload.group);
+                    // 管理通道：当前主会话，或当前主会话缺失时的上一任主会话（恢复）。
+                    group = await resolveManagedGroup(caller, payload.group);
                 } catch (error) {
                     return reply('denied', error instanceof Error ? error.message : String(error), null);
                 }
                 const request = typeof payload.request === 'string' && payload.request.trim() !== '' ? payload.request.trim() : 'list';
+                let parsedCommand = null;
+                try {
+                    parsedCommand = parseCommand(request);
+                } catch (error) {
+                    return reply('error', error instanceof Error ? error.message : String(error), null);
+                }
+                const leadChange = parsedCommand.verb === 'lead';
+                const oldLead = group.registry.lead();
+                let oldLeadStatus = null;
+                if (leadChange) {
+                    const targetLead = parsedCommand.args.sessionId;
+                    oldLeadStatus = oldLead !== '' ? await sessionExists(ctx, oldLead) : 'missing';
+                    // 换成本身是幂等操作，不查存在性；换给别人前目标必须存在（状态未知则放行，兼容旧宿主）。
+                    if (targetLead !== oldLead && (await sessionExists(ctx, targetLead)) === 'missing') {
+                        return reply('error', `LEAD_SESSION_NOT_FOUND: 目标会话不存在，不能把主会话换成它：${targetLead}`, { code: 'LEAD_SESSION_NOT_FOUND' });
+                    }
+                }
                 try {
                     const audit = await runCommand(group.registry, request);
                     if (!audit.ok) return reply('error', String(audit.reason), audit);
-                    if (!request.startsWith('list') && !request.startsWith('show')) await state.groups.save();
+                    if (leadChange) {
+                        const newLead = group.registry.lead();
+                        assignPreviousLead(group, {
+                            oldLead,
+                            newLead,
+                            caller,
+                            oldStatus: oldLeadStatus === null ? 'unknown' : oldLeadStatus
+                        });
+                        await state.groups.save();
+                    } else if (!request.startsWith('list') && !request.startsWith('show')) {
+                        await state.groups.save();
+                    }
                     return reply('ok', `${group.name}: ${request}`, { ...audit, group: group.toJSON() });
                 } catch (error) {
                     return reply('error', error instanceof Error ? error.message : String(error), null);
@@ -1179,7 +1546,7 @@ export function apply(ctx, config) {
             }
         },
         {
-            definition: toolDefinition('ms2_dispatch', '主会话把一张工单投给成员。参数：{"group":"整体名","memberId":"session-...","text":"..."}。', '{"group":"团队 A","memberId":"session-...","text":"..."}'),
+            definition: toolDefinition('ms2_dispatch', '仅主会话可用（当前主会话）：把一张工单投给成员；成员请用 ms2_report / ms2_notify。参数：{"group":"整体名","memberId":"session-...","text":"..."}。', '{"group":"团队 A","memberId":"session-...","text":"..."}'),
             async execute(args, exec) {
                 const failed = await readyError();
                 if (failed !== null) return failed;
@@ -1207,7 +1574,7 @@ export function apply(ctx, config) {
             }
         },
         {
-            definition: toolDefinition('ms2_resolve', '主会话裁决一条“等待人工”的工单：{"requestId":"...","action":"accept|fail"}。', '{"requestId":"...","action":"accept|fail"}'),
+            definition: toolDefinition('ms2_resolve', '仅主会话可用（当前主会话）：裁决一条“等待人工”的工单；成员请用 ms2_report / ms2_notify。参数：{"requestId":"...","action":"accept|fail"}。', '{"requestId":"...","action":"accept|fail"}'),
             async execute(args, exec) {
                 const failed = await readyError();
                 if (failed !== null) return failed;
@@ -1253,8 +1620,8 @@ export function apply(ctx, config) {
     if (commands && typeof commands.register === 'function') {
         commands.register({
             name: 'ms2',
-            description: '超级代理部署：panel 读面板数据，create 建整体，dissolve 解散整体，group rename/members 改整体',
-            input: { hint: 'panel / create {"name":"...","lead":"session-...","members":[...]} / dissolve <groupId> / group rename {"group":"g-...","name":"..."} / group members {"group":"g-...","members":["session-..."]}' },
+            description: '超级代理部署：panel 读面板数据，create 建整体（lead 省略时默认当前会话），dissolve 解散整体，group rename/members/claim/lead 管理整体',
+            input: { hint: 'panel / create {"name":"...","members":[...]}（lead 可省略，默认当前会话）/ dissolve <groupId> / group rename {"group":"g-...","name":"..."} / group members {"group":"g-...","members":["session-..."]} / group claim <groupId|名字> / group lead {"group":"g-...","lead":"session-..."}' },
             // 宿主传的是 invocation { commandId, agent, rawInput, attachments, signal }，
             // 不是 { input }；rawInput 是命令名之后的全部内容（含分隔空格）。
             async handler(invocation) {
@@ -1268,9 +1635,10 @@ export function apply(ctx, config) {
                     } catch (error) {
                         state.observeStats.lastReconcileError = error instanceof Error ? error.message : String(error);
                     }
-                    const groups = groupsSnapshot();
+                    const groups = await groupsSnapshotWithLead();
                     const wakeEvents = await wakeEventsFor(new Set(groups.map(group => group.id)));
-                    return { kind: 'success', text: JSON.stringify({ groups, wakeEvents }) };
+                    const wakeSent = await wakeSentFor(new Set(groups.map(group => group.id)));
+                    return { kind: 'success', text: JSON.stringify({ groups, wakeEvents, wakeSent }) };
                 }
                 if (text === 'create' || text.startsWith('create ')) {
                     await ready;
@@ -1281,8 +1649,20 @@ export function apply(ctx, config) {
                     } catch (error) {
                         return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
                     }
+                    const caller = invocation && invocation.agent && invocation.agent.id;
+                    const explicitLead = typeof payload.lead === 'string' && payload.lead.trim() !== '' ? payload.lead.trim() : null;
+                    let lead = explicitLead;
+                    if (explicitLead === null || explicitLead === caller) {
+                        if (typeof caller !== 'string' || caller.length === 0) {
+                            return { kind: 'error', text: '无法识别调用会话；请在 payload.lead 显式指定主会话 sessionId' };
+                        }
+                        // 面板/命令通道：lead 省略时默认就是发起创建的当前会话。
+                        lead = caller;
+                    } else if ((await sessionExists(ctx, explicitLead)) === 'missing') {
+                        return { kind: 'error', text: `LEAD_SESSION_NOT_FOUND: 目标会话不存在，不能设为整体主会话：${explicitLead}` };
+                    }
                     try {
-                        const group = state.groups.create({ name: payload.name, lead: payload.lead, members: payload.members });
+                        const group = state.groups.create({ name: payload.name, lead, members: payload.members });
                         state.coordinators.set(group.id, new Coordinator({
                             registry: group.registry,
                             channel: state.channel,
@@ -1292,7 +1672,7 @@ export function apply(ctx, config) {
                             onReported
                         }));
                         await state.groups.save();
-                        return { kind: 'success', text: JSON.stringify({ group: group.toJSON() }) };
+                        return { kind: 'success', text: JSON.stringify({ group: group.toJSON(), caller: caller ?? null, lead: group.registry.lead() }) };
                     } catch (error) {
                         return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
                     }
@@ -1343,7 +1723,46 @@ export function apply(ctx, config) {
                         return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
                     }
                 }
-                return { kind: 'error', text: '只支持 panel、create、dissolve、group rename 或 group members' };
+                if (text === 'group claim' || text.startsWith('group claim ')) {
+                    const failed = await readyError();
+                    if (failed !== null) return { kind: 'error', text: failed.summary };
+                    const rawArg = text.slice('group claim'.length).trim();
+                    let groupId = rawArg;
+                    // 也接受 JSON 形式：/ms2 group claim {"group":"g-..."}
+                    if (rawArg.startsWith('{')) {
+                        try {
+                            const payload = parseJson(rawArg, '{"group":"g-..."}');
+                            groupId = typeof payload.group === 'string' ? payload.group : '';
+                        } catch (error) {
+                            return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+                        }
+                    }
+                    const caller = invocation && invocation.agent && invocation.agent.id;
+                    try {
+                        const group = await claimGroup(caller, groupId);
+                        return { kind: 'success', text: JSON.stringify({ group: group.toJSON() }) };
+                    } catch (error) {
+                        return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+                    }
+                }
+                if (text === 'group lead' || text.startsWith('group lead ')) {
+                    const failed = await readyError();
+                    if (failed !== null) return { kind: 'error', text: failed.summary };
+                    let payload;
+                    try {
+                        payload = parseJson(text.slice('group lead'.length).trim(), '{"group":"g-...","lead":"session-..."}');
+                    } catch (error) {
+                        return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+                    }
+                    const caller = invocation && invocation.agent && invocation.agent.id;
+                    try {
+                        const group = await changeLeadByCommand(caller, payload.group, payload.lead);
+                        return { kind: 'success', text: JSON.stringify({ group: group.toJSON() }) };
+                    } catch (error) {
+                        return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+                    }
+                }
+                return { kind: 'error', text: '只支持 panel、create、dissolve、group rename、group members、group claim 或 group lead' };
             }
         });
     }
@@ -1393,6 +1812,8 @@ export function apply(ctx, config) {
     }
 
     function handleSessionEvent(session, event) {
+        // 热卸载后即使宿主仍把已排队的事件递过来，也不再归集/写账本/写日志（避免重建被删的数据目录）。
+        if (disposed) return;
         const resolved = resolveSession(session);
         const sessionId = resolved.id;
         if (event && typeof event === 'object') {
@@ -1430,34 +1851,76 @@ export function apply(ctx, config) {
     }
 
     const eventTargets = [];
+    const eventDisposers = [];
     for (const target of [ctx]) {
         if (!target || typeof target.on !== 'function' || eventTargets.includes(target)) continue;
         eventTargets.push(target);
         try {
             // global：宿主用 carrier 的 Context.filter 过滤监听器（cordis events.ts:171-173）。
-            target.on('session/event', handleSessionEvent, { global: true });
+            const dispose = target.on('session/event', handleSessionEvent, { global: true });
+            if (typeof dispose === 'function') eventDisposers.push(dispose);
+            // 兼容只提供 off() 的宿主：没有返回 disposer 时用同一 listener 引用反注册。
+            else if (typeof target.off === 'function') eventDisposers.push(() => target.off('session/event', handleSessionEvent));
         } catch {
             // 注册失败留给观测日志与 ms2_status 暴露，不阻断插件加载。
         }
     }
 
+    // 热卸载：先摘掉事件监听并置 disposed（已排队的 append/rotate 静默退出）；实例锁由更早注册的 effect 释放。
+    if (typeof ctx.effect === 'function') {
+        ctx.effect(() => () => {
+            disposed = true;
+            for (const dispose of eventDisposers.splice(0)) {
+                try {
+                    dispose();
+                } catch {
+                    // 单个注销失败不影响其余清理。
+                }
+            }
+        }, 'dsh-supergroup-event-listeners');
+    }
+
     // 权限面：跨会话通道只归各自整体的主会话；成员按角色策略执行。
+    // 守卫只做「当前身份」的快速判定：每次调用现算当前 lead / 当前名单，不信任 previousLead 的旧主权限，
+    // 也不缓存成员身份（被移除后立刻恢复普通权限）；previousLead 仅能经 ms2_members 进入异步核验。
     if (safetyTools && typeof safetyTools.guard === 'function') {
         safetyTools.guard((exec) => {
-            const caller = exec && exec.agent && exec.agent.id;
-            if (typeof caller !== 'string' || state.groups === null) return;
+            let caller;
+            let rawName;
+            try {
+                caller = exec && exec.agent && exec.agent.id;
+                rawName = exec && exec.name;
+            } catch {
+                // 读取字段就抛异常的可疑调用：不能按「放行」处理。
+                return 'MS2_DENIED: malformed tool execution';
+            }
+            if (typeof caller !== 'string' || caller.length === 0 || state.groups === null) return;
             const groups = state.groups.list();
-            if (groups.some(group => group.registry.isLead(caller))) return;
-            // 按当前名单现算，不查可能过期的缓存：成员被移除后必须立刻恢复普通权限。
+            // 身份每次现算：lead 身份只在本人当 lead 的组里生效；其它组仍按成员策略走。
+            const ledAny = groups.some(group => group.registry.isLead(caller));
             const memberships = groups.filter(group => group.registry.get(caller) !== undefined);
             if (memberships.length === 0) return;
-            if (typeof exec.name === 'string' && exec.name.startsWith('ms2_') && !MEMBER_WAKE_TOOLS.has(exec.name)) {
-                return 'MS2_MEMBER_DENIED: 成员不能直接使用协调体工具，请经主会话';
+            // 工具名先归一化再判：非字符串 / 空名 / 大小写 / 首尾空白的 ms2_* 变体都不能绕过。
+            if (typeof rawName !== 'string' || rawName.trim().length === 0) {
+                return ledAny ? undefined : 'MS2_DENIED: 无法识别的工具名';
             }
+            const normalizedName = rawName.trim().toLowerCase();
+            if (!ledAny && normalizedName.startsWith('ms2_') && !MEMBER_WAKE_TOOLS.has(normalizedName)) {
+                // 上一任主会话的恢复入口：放行给 ms2_members 的 handler 用 sessionQuery 异步核验当前主会话是否缺失。
+                if (normalizedName === 'ms2_members' && groups.some(group => group.previousLead === caller)) return;
+                return 'MS2_MEMBER_DENIED: 成员不能直接使用协调体工具，请用 ms2_report 上报结果，或用 ms2_notify 通知主会话';
+            }
+            // 逐组按当前名单查策略，任一组成员身份拒绝即拒绝；双角色（A 组 lead + B 组成员）在 B 组照常受限。
             for (const group of memberships) {
                 const policy = policiesFor(group.registry).get(caller);
                 if (policy === undefined) continue;
-                const verdict = checkToolAllowed(policy, exec.name);
+                let verdict;
+                try {
+                    verdict = checkToolAllowed(policy, normalizedName);
+                    if (verdict.allowed && rawName !== normalizedName) verdict = checkToolAllowed(policy, rawName);
+                } catch {
+                    return 'MS2_DENIED: 工具名不合法';
+                }
                 if (!verdict.allowed) return `MS2_DENIED: ${verdict.reason}`;
             }
         });

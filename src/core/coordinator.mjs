@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 
-import { locateResult } from './delivery.mjs';
+import { ABORTED_TURN_REASON, locateResult } from './delivery.mjs';
 import { rebuildTasks } from './ledger.mjs';
 
 const REPORT_STATUSES = new Set(['completed', 'blocked', 'failed']);
@@ -80,8 +80,55 @@ export class Coordinator {
         void write.finally(() => this.#writes.delete(write));
     }
 
-    /** 把一次已确认的结算写进任务行并记 settled（调用方保证任务已存在）。 */
+    /**
+     * 一条结果是否还允许写进任务行：
+     * - delivered / uncertain 等待结案，允许；
+     * - 成员自报 completed 但还没被核实（provisional），允许被事件/对账复核；
+     * - 已核实（verified）、已有人工裁决、等待人工、或已经是 failed/needs_human 的行，
+     *   一律不允许被后续事件或账本回放覆盖。失败与人工态只能走 resolveHuman。
+     */
+    #canSettle(task) {
+        if (task.state === 'delivered' || task.state === 'uncertain') return true;
+        return task.state === 'completed' && task.provisional === true && task.verified !== true;
+    }
+
+    /**
+     * 回合被中止（reason:'aborted'，例如重启/优雅退出打断了回合）不是成员失败：
+     * 不写 settled/failed，把工单降成 uncertain 并留证，等人工裁决或后续对账。
+     * 已经收到的部分文本仍留在 task.result，供 resolve accept 采用。
+     */
+    #markTurnAborted(task, item) {
+        task.state = 'uncertain';
+        task.reason = 'turn-aborted';
+        if (Number.isSafeInteger(item.turn)) task.turn = item.turn;
+        task.result = typeof item.text === 'string' ? item.text : '';
+        task.provisional = false;
+        task.verified = false;
+        this.#tracker.forget(task.requestId);
+        // 仍由本整体登记：恢复对账期间别的整体不能把它当成人类插话。
+        if (typeof this.#channel.remember === 'function') this.#channel.remember(task.requestId);
+        this.#record({
+            kind: 'uncertain',
+            requestId: task.requestId,
+            reason: 'turn-aborted',
+            turn: Number.isSafeInteger(task.turn) ? task.turn : null,
+            result: task.result
+        });
+    }
+
+    /** 事件快路径与历史对账的统一入口：aborted 转 uncertain，其余正常结算。 */
+    #applySettlement(task, item) {
+        if (!this.#canSettle(task)) return false;
+        if (item.state === 'failed' && item.reason === ABORTED_TURN_REASON) {
+            this.#markTurnAborted(task, item);
+            return true;
+        }
+        return this.#settleTask(task, item);
+    }
+
+    /** 把一次已确认的结算写进任务行并记 settled；不可结算的行返回 false 且不改任何状态。 */
     #settleTask(task, item) {
+        if (!this.#canSettle(task)) return false;
         task.state = item.state;
         task.turn = item.turn;
         task.result = item.text;
@@ -104,6 +151,7 @@ export class Coordinator {
             ...item.settlementReason === undefined ? {} : { settlementReason: item.settlementReason },
             ...item.supersededBy === undefined ? {} : { supersededBy: item.supersededBy }
         });
+        return true;
     }
 
     /**
@@ -131,6 +179,19 @@ export class Coordinator {
         }
         const plan = [];
         for (const task of this.#tasks.values()) {
+            if (task.state === 'uncertain') {
+                // 上次运行已因回合中止（turn-aborted）等证据降级成 uncertain 的工单：
+                // 不重复记账，但必须继续出现在恢复清单里，等人工裁决或历史对账。
+                if (typeof this.#channel.remember === 'function') this.#channel.remember(task.requestId);
+                plan.push({
+                    requestId: task.requestId,
+                    sessionId: task.sessionId,
+                    label: task.label,
+                    state: 'uncertain',
+                    decision: task.idempotent === true ? 'retry' : 'needs_human'
+                });
+                continue;
+            }
             if (task.state !== 'delivered') continue;
             task.state = 'uncertain';
             task.reason = 'restart';
@@ -200,9 +261,29 @@ export class Coordinator {
                 error: delivery.code,
                 errorMessage: delivery.message === undefined ? null : delivery.message,
                 text: '',
-                turn: null
+                turn: null,
+                result: '',
+                source: null,
+                provisional: false,
+                verified: false,
+                reportKey: null,
+                idempotent: idempotent === true
             };
             this.#tasks.set(id, task);
+            // 投递失败也是一次确定的结果，必须落账；否则重启后这张单会凭空消失。
+            // 不新增 kind：仍记 dispatch，用 state:'failed' + error/errorMessage 区分。
+            this.#record({
+                kind: 'dispatch',
+                requestId: id,
+                sessionId: member.sessionId,
+                label: member.label,
+                roleClass: member.roleClass,
+                text: '',
+                idempotent: idempotent === true,
+                state: 'failed',
+                error: delivery.code,
+                errorMessage: delivery.message === undefined ? null : delivery.message
+            });
             return { ...task, duplicate: Boolean(delivery.duplicate) };
         }
         if (delivery.duplicate) {
@@ -236,7 +317,7 @@ export class Coordinator {
         const early = this.#earlySettled.get(id);
         if (early !== undefined) {
             this.#earlySettled.delete(id);
-            for (const item of early) this.#settleTask(task, item);
+            for (const item of early) this.#applySettlement(task, item);
         }
         return { ...task, duplicate: false };
     }
@@ -356,6 +437,10 @@ export class Coordinator {
         target.reportDetail = detail;
         if (status === 'blocked') target.reason = 'member_blocked';
         else if (status === 'failed') target.reason = 'member_failed';
+        // blocked / failed 是成员给出的定论，不是“待核实”：放弃跟踪，
+        // 之后同一回合的 turn/end 或对账历史都不能把它改写成 completed。
+        // completed 仍保持 provisional，继续等事件/对账复核。
+        if (status !== 'completed') this.#tracker.forget(target.requestId);
 
         // 上报已经落账、内存也已更新，才唤醒主会话；唤醒失败只影响 wake 字段，
         // 绝不回滚这次上报。self-wake 直接跳过，不产生 prompt。
@@ -446,7 +531,7 @@ export class Coordinator {
                 this.#earlySettled.set(item.requestId, early);
                 continue;
             }
-            this.#settleTask(task, item);
+            this.#applySettlement(task, item);
         }
         return settled;
     }
@@ -475,6 +560,20 @@ export class Coordinator {
         if (task.state !== 'delivered' && task.state !== 'uncertain'
             && !(task.state === 'completed' && task.provisional === true)) {
             return { state: 'skipped', requestId, taskState: task.state };
+        }
+        // 只有 delivered 工单会被 aborted 降级：uncertain 仍只认 completed 证据，
+        // 成员已自报 completed 的 provisional 仍按“对账赢”的旧规则处理。
+        if (task.state === 'delivered' && located.state === 'failed' && located.reason === ABORTED_TURN_REASON) {
+            this.#markTurnAborted(task, located);
+            await this.flush();
+            return {
+                state: 'uncertain',
+                requestId,
+                taskState: task.state,
+                turn: located.turn,
+                result: located.text,
+                reason: 'turn-aborted'
+            };
         }
         if (uncertain) {
             const priorReason = task.reason;

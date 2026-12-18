@@ -283,3 +283,195 @@ test('账本写失败：writeErrors 留下最近错误而不是静默吞掉', as
     assert.equal(errors[0].requestId, 'r-write-fail');
     assert.match(errors[0].message, /disk full/);
 });
+
+/** 模拟一张工单对应的完整回合：锚点 user/message → turn/start → assistant/message → turn/end。 */
+function turnEvents(requestId, turn, { text = '', reason = 'completed' } = {}) {
+    const events = [
+        { type: 'user/message', data: { turn, source: { kind: 'user', rpcId: requestId } } },
+        { type: 'turn/start', data: { turn } }
+    ];
+    if (text.length > 0) {
+        events.push({
+            type: 'assistant/message',
+            data: { turn, message: { content: [{ type: 'text', text }] } }
+        });
+    }
+    events.push({ type: 'turn/end', data: { turn, reason } });
+    return events;
+}
+
+test('投递失败也落账：重启恢复后仍是 failed 且保留错误码，不会被当成未结算重发', async () => {
+    const ledger = new TaskLedger();
+    const failingRegistry = new SessionRegistry({ lead: 'session-lead-a', members: [{ sessionId: 'session-member-a' }] });
+    const failingChannel = new DeliveryChannel({
+        prompt: async () => {
+            const error = new Error('session "session-member-a" not found');
+            error.code = 'session/not-found';
+            throw error;
+        }
+    });
+    const first = new Coordinator({
+        registry: failingRegistry,
+        channel: failingChannel,
+        tracker: new ResultTracker(),
+        ledger,
+        groupId: 'g-fail'
+    });
+    const task = await first.dispatch('session-member-a', '发不出去的任务', { requestId: 'r-dispatch-fail', idempotent: true });
+    assert.equal(task.state, 'failed');
+    assert.equal(task.error, 'session/not-found');
+    assert.equal(coordinatorTaskState(first, 'r-dispatch-fail'), 'failed');
+    assert.equal(first.outstanding().length, 0);
+    await first.flush();
+
+    const records = await ledger.load();
+    const dispatchRows = records.filter(record => record.kind === 'dispatch');
+    assert.equal(dispatchRows.length, 1, '投递失败也必须留下 dispatch 记录');
+    assert.equal(dispatchRows[0].requestId, 'r-dispatch-fail');
+    assert.equal(dispatchRows[0].state, 'failed');
+    assert.equal(dispatchRows[0].error, 'session/not-found');
+    assert.match(dispatchRows[0].errorMessage, /not found/);
+    assert.equal(dispatchRows[0].text, '');
+    assert.equal(dispatchRows[0].idempotent, true);
+    assert.equal(dispatchRows[0].groupId, 'g-fail');
+
+    // 重启：换一份能正常投递的通道，恢复也只能重放账本，不能把失败单变成 delivered 或重新派发。
+    const registry = new SessionRegistry({ lead: 'session-lead-a', members: [{ sessionId: 'session-member-a' }] });
+    let delivered = 0;
+    const second = new Coordinator({
+        registry,
+        channel: new DeliveryChannel({ prompt: async () => { delivered += 1; return { accepted: true }; } }),
+        tracker: new ResultTracker(),
+        ledger,
+        groupId: 'g-fail'
+    });
+    const plan = await second.recover();
+    assert.deepEqual(plan, [], '投递失败不是“未结算”，不进恢复清单');
+    assert.equal(delivered, 0, '恢复绝不自动重发');
+    assert.equal(second.outstanding().length, 0);
+    assert.equal(second.recoveryPlan().length, 0);
+    const recovered = second.tasks().find(item => item.requestId === 'r-dispatch-fail');
+    assert.equal(recovered.state, 'failed');
+    assert.equal(recovered.error, 'session/not-found');
+    assert.match(recovered.errorMessage, /not found/);
+    assert.equal(recovered.text, '');
+    assert.equal(recovered.idempotent, true);
+    assert.equal(recovered.provisional, false);
+    assert.equal(recovered.verified, false);
+    assert.throws(() => second.resolveHuman('r-dispatch-fail', 'accept'), /COORDINATOR_NOT_NEEDS_HUMAN/);
+});
+
+test('回合被中止（aborted）不是成员失败：工单转 uncertain 留证并落账，重启后仍待人裁决', async () => {
+    const ledger = new TaskLedger();
+    const { registry, channel } = setup();
+    const coordinator = new Coordinator({ registry, channel, tracker: new ResultTracker(), ledger, groupId: 'g-abort' });
+    await coordinator.dispatch('session-member-a', '长任务，可能被重启打断', { requestId: 'r-abort' });
+    for (const event of turnEvents('r-abort', 4, { text: '做到一半', reason: 'aborted' })) {
+        coordinator.observe('session-member-a', event);
+    }
+    const [task] = coordinator.tasks();
+    assert.equal(task.state, 'uncertain', 'aborted 只能降级为 uncertain，不能记成 failed');
+    assert.equal(task.reason, 'turn-aborted');
+    assert.equal(task.turn, 4);
+    assert.equal(task.result, '做到一半', '已收到的部分文本要保留，供人工 accept 采用');
+    assert.equal(task.provisional, false);
+    assert.equal(task.verified, false);
+    assert.equal(coordinator.outstanding().length, 1);
+    assert.equal(coordinator.recoveryPlan().length, 1);
+
+    // 后续事件不能把 uncertain 结算成 completed/failed（tracker 已放弃跟踪）。
+    for (const event of turnEvents('r-abort', 4, { text: '后来又说完成了', reason: 'completed' })) {
+        coordinator.observe('session-member-a', event);
+    }
+    assert.equal(coordinator.tasks()[0].state, 'uncertain');
+    assert.equal(coordinator.tasks()[0].result, '做到一半');
+
+    await coordinator.flush();
+    const records = await ledger.load();
+    assert.equal(records.filter(record => record.kind === 'settled').length, 0, 'aborted 不得写 settled');
+    assert.equal(records.filter(record => record.kind === 'report').length, 0, 'aborted 不得伪装成成员上报');
+    const uncertain = records.filter(record => record.kind === 'uncertain');
+    assert.equal(uncertain.length, 1);
+    assert.equal(uncertain[0].requestId, 'r-abort');
+    assert.equal(uncertain[0].reason, 'turn-aborted');
+    assert.equal(uncertain[0].turn, 4);
+    assert.equal(uncertain[0].result, '做到一半');
+    assert.equal(uncertain[0].groupId, 'g-abort');
+
+    // 重启后仍是 uncertain，保留回合与部分文本，进恢复清单等人工裁决。
+    const restarted = new Coordinator({
+        registry,
+        channel: new DeliveryChannel({ prompt: async () => ({ accepted: true }) }),
+        tracker: new ResultTracker(),
+        ledger,
+        groupId: 'g-abort'
+    });
+    const plan = await restarted.recover();
+    assert.equal(plan.length, 1);
+    assert.equal(plan[0].requestId, 'r-abort');
+    assert.equal(plan[0].state, 'uncertain');
+    assert.equal(plan[0].decision, 'needs_human');
+    const [recovered] = restarted.tasks();
+    assert.equal(recovered.state, 'uncertain');
+    assert.equal(recovered.reason, 'turn-aborted');
+    assert.equal(recovered.turn, 4);
+    assert.equal(recovered.result, '做到一半');
+    assert.equal(recovered.verified, false);
+
+    // 人工仍可裁决：accept 采用已记录的部分结果。
+    const resolved = restarted.resolveHuman('r-abort', 'accept');
+    assert.equal(resolved.state, 'completed');
+    assert.equal(resolved.reason, 'human_accepted');
+    assert.equal(resolved.result, '做到一半');
+    await restarted.flush();
+
+    // 人工裁决后再重启：保持 completed / human_accepted，不会被旧账本改回 uncertain 或 failed。
+    const third = new Coordinator({
+        registry,
+        channel: new DeliveryChannel({ prompt: async () => ({ accepted: true }) }),
+        tracker: new ResultTracker(),
+        ledger,
+        groupId: 'g-abort'
+    });
+    const planAfter = await third.recover();
+    assert.deepEqual(planAfter, []);
+    const [finalTask] = third.tasks();
+    assert.equal(finalTask.state, 'completed');
+    assert.equal(finalTask.reason, 'human_accepted');
+    assert.equal(finalTask.resolvedBy, 'human');
+});
+
+test('派工在途时收到 aborted：dispatch 落账后任务仍是 uncertain，而不是 failed', async () => {
+    const ledger = new TaskLedger();
+    const { registry } = setup();
+    let coordinator;
+    const channel = new DeliveryChannel({
+        prompt: async () => {
+            for (const event of turnEvents('r-live-abort', 6, { text: '在途被中止', reason: 'aborted' })) {
+                coordinator.observe('session-member-a', event);
+            }
+            return { accepted: true };
+        }
+    });
+    coordinator = new Coordinator({ registry, channel, tracker: new ResultTracker(), ledger, groupId: 'g-live' });
+    const task = await coordinator.dispatch('session-member-a', '在途任务', { requestId: 'r-live-abort' });
+    assert.equal(task.state, 'uncertain');
+    assert.equal(task.reason, 'turn-aborted');
+    assert.equal(task.turn, 6);
+    assert.equal(task.result, '在途被中止');
+    await coordinator.flush();
+    const records = await ledger.load();
+    assert.equal(records.filter(record => record.kind === 'settled').length, 0);
+    const uncertain = records.filter(record => record.kind === 'uncertain');
+    assert.equal(uncertain.length, 1);
+    assert.equal(uncertain[0].reason, 'turn-aborted');
+    assert.equal(uncertain[0].turn, 6);
+    assert.equal(uncertain[0].result, '在途被中止');
+});
+
+/** 取指定工单状态；找不到时直接失败，避免断言落在 undefined 上。 */
+function coordinatorTaskState(coordinator, requestId) {
+    const task = coordinator.tasks().find(item => item.requestId === requestId);
+    assert.ok(task, `找不到工单 ${requestId}`);
+    return task.state;
+}

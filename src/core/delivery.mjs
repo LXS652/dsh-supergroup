@@ -8,6 +8,12 @@
 /** 派工正文末尾的固定提示；不是自由文本通道，只提醒成员有这个上报入口。 */
 export const REPORT_HINT = '（完成后调用 ms2_report 上报；status 与 summary 必填）';
 
+/**
+ * 宿主 turn/end 的 reason 归一化后为 'aborted' 时表示回合被中止（重启、退出或取消），
+ * 不是成员执行失败。归集层仍保留这个原始 reason，由 coordinator 决定降级为 uncertain。
+ */
+export const ABORTED_TURN_REASON = 'aborted';
+
 /** 一条投递请求；mode='steer' 打断当前轮，缺省则排队等待。 */
 export function buildPromptRequest({ sessionId, requestId, text, mode }) {
     if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('DELIVERY_INVALID_SESSION');
